@@ -128,10 +128,18 @@
         </select>
       </div>
       <div class="setting-row">
+        <span class="setting-label">舰船航迹线</span>
+        <select class="neo-select" :value="trailMode" @change="onTrailModeChange">
+          <option value="subtle">极淡轨迹（默认开启）</option>
+          <option value="bright">高亮轨迹（清晰观察转向弧）</option>
+          <option value="off">关闭（纯真空无航迹）</option>
+        </select>
+      </div>
+      <div class="setting-row">
         <span class="setting-label">开场动画</span>
         <select class="neo-select" :value="entryFx" @change="onEntryFxChange">
-          <option value="door">传送门（能量块组装）</option>
-          <option value="sphere">能量球（六边形拼接）</option>
+          <option value="door">超空间传送门（穿门跃迁）</option>
+          <option value="sphere">量子空间折跃（空间泡重构）</option>
           <option value="off">关闭</option>
         </select>
       </div>
@@ -198,23 +206,92 @@
       </div>
     </div>
 
-    <!-- 接口接入 -->
+    <!-- M5 外部 AI 大脑热插拔（OpenAI 兼容 / DeepSeek / 本机 Ollama） -->
     <div class="settings-section">
       <div class="section-title">
         <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" style="vertical-align:-1px;margin-right:5px;"><path d="M5 1L1 5v6l4 4h6l4-4V5l-4-4z"/><line x1="5" y1="6" x2="11" y2="6"/><line x1="5" y1="10" x2="11" y2="10"/></svg>
-        接口接入（预留）
+        AI 大脑接入（LLMBrain 热插拔）
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">启用外部 LLM 大脑</span>
+        <button
+          type="button"
+          class="toggle-btn"
+          data-ai-enabled-toggle
+          :class="{ on: settings.aiEnabled }"
+          @click="settings.aiEnabled = !settings.aiEnabled"
+        >
+          {{ settings.aiEnabled ? '已启用（超时 0ms 降级）' : '已关闭（离线 RuleBrain）' }}
+        </button>
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">快捷预设</span>
+        <div class="ai-preset-row">
+          <button type="button" class="ai-preset-btn" data-ai-preset="ollama" @click="applyAiPreset('ollama')">本机 Ollama</button>
+          <button type="button" class="ai-preset-btn" data-ai-preset="deepseek" @click="applyAiPreset('deepseek')">DeepSeek</button>
+          <button type="button" class="ai-preset-btn" data-ai-preset="openai" @click="applyAiPreset('openai')">OpenAI</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">API Base URL</span>
+        <input type="text" v-model="settings.apiUrl" class="neo-input" placeholder="http://127.0.0.1:11434/v1" />
       </div>
       <div class="setting-row">
         <span class="setting-label">API Key</span>
-        <input type="password" v-model="settings.apiKey" class="neo-input" placeholder="sk-..." />
+        <input type="password" v-model="settings.apiKey" class="neo-input" placeholder="本机 Ollama 可留空 · 仅存本地" />
       </div>
       <div class="setting-row">
         <span class="setting-label">模型名称</span>
-        <input type="text" v-model="settings.apiModel" class="neo-input" placeholder="gpt-4o" />
+        <input type="text" v-model="settings.apiModel" class="neo-input" placeholder="qwen2.5:14b / deepseek-flash / gpt-4o-mini" />
       </div>
       <div class="setting-row">
-        <span class="setting-label">API URL</span>
-        <input type="text" v-model="settings.apiUrl" class="neo-input" placeholder="https://api.openai.com/v1" />
+        <span class="setting-label">超时降级 (ms)</span>
+        <input type="number" v-model.number="settings.aiTimeoutMs" min="1500" max="15000" step="500" class="neo-input" />
+      </div>
+
+      <div class="ai-domains-box">
+        <label class="ai-domain-item">
+          <input type="checkbox" v-model="settings.aiDomainStrategy" />
+          <span>① 统帅部月度战役总方针与多舰队战略协同（含密电）</span>
+        </label>
+        <label class="ai-domain-item">
+          <input type="checkbox" v-model="settings.aiDomainTactical" />
+          <span>② 3D 战术提督开战部署与 30s 拐点变阵喊话</span>
+        </label>
+        <label class="ai-domain-item">
+          <input type="checkbox" v-model="settings.aiDomainDialogue" />
+          <span>③ 官邸拜访 / 拜师 / 献策审批 / 军议辩论 / 军令验收活对话</span>
+        </label>
+        <label class="ai-domain-item">
+          <input type="checkbox" v-model="settings.aiDomainPlanetEvent" />
+          <span>④ 驻地星球与朝局突发事件动态叙事导演</span>
+        </label>
+        <label class="ai-domain-item">
+          <input type="checkbox" v-model="settings.aiDomainHistorian" />
+          <span>⑤ 重大星域会战与 IF 分岔「后世银河战史编年官」评注</span>
+        </label>
+      </div>
+
+      <div class="ai-test-row">
+        <button
+          type="button"
+          class="ai-test-btn"
+          data-ai-test-btn
+          :disabled="aiTesting"
+          @click="runAiConnectionTest"
+        >
+          {{ aiTesting ? '⏳ 测速校验中...' : '⚡ 一键连通性测速' }}
+        </button>
+        <span v-if="aiTestResult" class="ai-test-status" :class="aiTestResult.ok ? 'ok' : 'err'">
+          {{ aiTestResult.ok ? `✅ 已连通 · ${aiTestResult.latencyMs}ms · 「${aiTestResult.sampleReply}」` : `⚠ ${aiTestResult.error}` }}
+        </span>
+      </div>
+
+      <div class="setting-hints">
+        <div class="setting-hint">通吃 OpenAI Chat Completions 兼容接口与本机 Ollama；未填 Key 或网络超时将 0ms 无痕降级回本地 28 维标签 <code>RuleBrain</code>，绝不卡顿帧率。</div>
       </div>
     </div>
     </div>
@@ -229,6 +306,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { useSettingsStore } from '../../store/settingsStore';
+import { testBrainConnection, type BrainConnectionTestResult } from '../../game/brainV2';
 import { FACTION_SCHEMES } from '../../config/factionThemes';
 import { getState, addListener, removeListener, skipToNext, playTrack, getTrackEntries, type MusicManagerState } from '../../services/MusicManager';
 import {
@@ -241,6 +319,50 @@ import {
 } from '../../services/fontManager';
 
 const settings = useSettingsStore() as any;
+
+// ===== M5 外部 AI 预设与连通性测速 =====
+const aiTesting = ref(false);
+const aiTestResult = ref<BrainConnectionTestResult | null>(null);
+
+function applyAiPreset(kind: 'ollama' | 'deepseek' | 'openai') {
+  aiTestResult.value = null;
+  if (kind === 'ollama') {
+    settings.apiUrl = 'http://127.0.0.1:11434/v1';
+    settings.apiModel = 'qwen2.5:14b';
+    settings.apiKey = '';
+  } else if (kind === 'deepseek') {
+    settings.apiUrl = 'https://api.deepseek.com';
+    settings.apiModel = 'deepseek-flash';
+  } else {
+    settings.apiUrl = 'https://api.openai.com/v1';
+    settings.apiModel = 'gpt-4o-mini';
+  }
+}
+
+async function runAiConnectionTest() {
+  if (aiTesting.value) return;
+  aiTesting.value = true;
+  aiTestResult.value = null;
+  try {
+    aiTestResult.value = await testBrainConnection({
+      enabled: true,
+      baseUrl: settings.apiUrl,
+      apiKey: settings.apiKey,
+      model: settings.apiModel,
+      timeoutMs: Number(settings.aiTimeoutMs) || 4500,
+      domains: {
+        strategicAndTactical: Boolean(settings.aiDomainStrategy || settings.aiDomainTactical),
+        supremeStrategy: Boolean(settings.aiDomainStrategy),
+        tacticalCommander: Boolean(settings.aiDomainTactical),
+        dialogueAndCouncil: Boolean(settings.aiDomainDialogue),
+        planetEventDirector: Boolean(settings.aiDomainPlanetEvent),
+        warHistorian: Boolean(settings.aiDomainHistorian),
+      },
+    });
+  } finally {
+    aiTesting.value = false;
+  }
+}
 
 // ===== [v66] 字体与字号 =====
 // 字体清单是编译期扫描 assets/fonts/ 得到的（见 services/fontManager.ts），无需手工维护。
@@ -314,6 +436,16 @@ const b3dQuality = computed<'high' | 'medium' | 'low'>({
 function onB3dQualityChange(e: Event) {
   const v = (e.target as HTMLSelectElement).value;
   if (v === 'high' || v === 'medium' || v === 'low') b3dQuality.value = v;
+}
+
+// [v2.3] 3D 战场航迹线显示模式（默认极淡开启）
+const trailMode = computed<'subtle' | 'bright' | 'off'>({
+  get: () => settings.tacticalTrailMode ?? 'subtle',
+  set: (v) => { settings.tacticalTrailMode = v; },
+});
+function onTrailModeChange(e: Event) {
+  const v = (e.target as HTMLSelectElement).value;
+  if (v === 'subtle' || v === 'bright' || v === 'off') trailMode.value = v;
 }
 
 // [v4] 开场动画形式（door 传送门 / sphere 能量球 / off 关闭）——由战斗 3D 层在创建时读取生效（下一场战斗生效）。
@@ -488,6 +620,35 @@ function onTrackSelect(e: Event) {
 .swatch { width: 16px; height: 16px; border-radius: var(--ui-radius); display: inline-block; box-shadow: 0 0 6px rgba(0,0,0,0.4); }
 .swatch.ally { border: 1px solid rgba(255,255,255,0.3); }
 .swatch.empire { border: 1px solid rgba(255,255,255,0.3); }
+
+/* M5 LLMBrain 预设、三域开关与连通性测速样式 */
+.ai-preset-row { flex: 1; display: flex; gap: 6px; flex-wrap: wrap; }
+.ai-preset-btn {
+  padding: 4px 10px; border-radius: var(--ui-radius); font-size: var(--fs-caption); font-weight: 700;
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.30); background: rgba(var(--ui-accent-rgb), 0.08);
+  color: var(--color-cyan); cursor: pointer; transition: all 0.15s;
+}
+.ai-preset-btn:hover { background: rgba(var(--ui-accent-rgb), 0.20); border-color: var(--color-cyan); }
+.ai-domains-box {
+  display: flex; flex-direction: column; gap: 5px;
+  padding: 8px 10px; border-radius: var(--ui-radius-lg);
+  background: rgba(0, 0, 0, 0.22); border: 1px solid rgba(var(--ui-accent-rgb), 0.16);
+}
+.ai-domain-item {
+  display: flex; align-items: center; gap: 8px;
+  font-size: var(--fs-caption); color: var(--color-text-primary); cursor: pointer;
+}
+.ai-test-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 2px; }
+.ai-test-btn {
+  padding: 6px 12px; border-radius: var(--ui-radius); font-size: var(--fs-caption); font-weight: 800;
+  border: 1px solid rgba(245, 196, 81, 0.55); background: rgba(245, 196, 81, 0.16);
+  color: #fef08a; cursor: pointer; transition: all 0.15s;
+}
+.ai-test-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.ai-test-btn:hover:not(:disabled) { background: rgba(245, 196, 81, 0.28); }
+.ai-test-status { font-size: var(--fs-caption); font-weight: 700; }
+.ai-test-status.ok { color: #6ee7b7; }
+.ai-test-status.err { color: #fbbf24; }
 
 /* 恢复默认（面板外、贴底，不参与三列流） */
 .settings-footer { display: flex; justify-content: flex-end; padding-top: 10px; border-top: 1px solid var(--overlay-hover); flex-shrink: 0; }

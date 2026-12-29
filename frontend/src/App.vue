@@ -3,6 +3,10 @@
     <TitleScreen v-if="gameState === 'title'" />
     <MainMenu v-if="gameState === 'menu'" />
     <SimScreen v-if="gameState === 'sim'" />
+    <V2SkirmishSetup v-if="gameState === 'v2skirmish'" />
+    <TacticalV2Sandbox v-if="gameState === 'v2sandbox'" />
+    <CampaignSetupV2Screen v-if="gameState === 'strategyV2Setup'" />
+    <StrategicV2Screen v-if="gameState === 'strategyV2'" />
 
     <div v-if="gameState === 'game'" class="game-screen" style="position: fixed; top: 0; left: 0; right: 0; bottom: 0; width: 100%; height: 100%; z-index: 999;">
       <GameHeader />
@@ -113,6 +117,7 @@
     <CommsPanel />
 
     <!-- 指挥面板（游戏暂停时显示） -->
+    <TacticalHudBar />
     <CommandPanel
       v-if="showCommandPanel && commandBridge.cpState"
       :cp-state="commandBridge.cpState"
@@ -160,6 +165,10 @@ import MainMenu from './components/meta/MainMenu.vue';
 import EditorScreen from './components/EditorScreen.vue';
 import StrategicScreen from './components/meta/StrategicScreen.vue';
 import SimScreen from './components/meta/SimScreen.vue';
+import TacticalV2Sandbox from './components/battle/TacticalV2Sandbox.vue';
+import V2SkirmishSetup from './components/battle/V2SkirmishSetup.vue';
+import CampaignSetupV2Screen from './components/strategic/CampaignSetupV2Screen.vue';
+import StrategicV2Screen from './components/strategic/StrategicV2Screen.vue';
 import TitleScreen from './components/meta/TitleScreen.vue';
 import SaveManagerModal from './components/meta/SaveManagerModal.vue';
 import AdmiralSelectModal from './components/meta/AdmiralSelectModal.vue';
@@ -169,6 +178,7 @@ import ConfirmDialog from './components/meta/ConfirmDialog.vue';
 import OpeningBriefing from './components/meta/OpeningBriefing.vue';
 import { useSettingsStore } from './store/settingsStore';
 import CommandPanel from './components/battle/CommandPanel.vue';
+import TacticalHudBar from './components/battle/TacticalHudBar.vue';
 import CouncilWarRoom from './components/battle/CouncilWarRoom.vue';
 import BattleIntroOverlay from './components/battle/BattleIntroOverlay.vue';
 import FloatBubble from './components/battle/FloatBubble.vue';
@@ -269,7 +279,7 @@ const handleCaptureResolve = (action: string) => {
   else if (action === 'liberate') s.handleCaptureLiberate?.();
 };
 
-const gameState = computed<'title' | 'menu' | 'editor' | 'game' | 'strategy' | 'sim'>(() => (store.gameState as any).value ?? store.gameState);
+const gameState = computed<'title' | 'menu' | 'editor' | 'game' | 'strategy' | 'sim' | 'v2skirmish' | 'v2sandbox' | 'strategyV2Setup' | 'strategyV2'>(() => (store.gameState as any).value ?? store.gameState);
 const isDataLoaded = computed<boolean>(() => (store.isDataLoaded as any).value ?? store.isDataLoaded);
 const gameOver = computed<boolean>(() => (store.gameOver as any).value ?? store.gameOver);
 
@@ -460,13 +470,10 @@ const handleKeyDown = (e: KeyboardEvent) => {
   //   分别由 CommandPanel、BattleScene 的 keydown-ESC、BattleIntroOverlay 各自处理。
   //   退出战斗必须走 GameControls 的「撤退」按钮（显式点击 + 二次确认）。
   //   ⇒ 此处**故意不监听 Esc**；不要再把 returnToMetaMenu 挂回来。
-  else if (['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5'].includes(e.code)) {
-    // [W5.1 补 · lead 裁决] 部署期 1-5 归「阵型」（由 BattleScene 的部署期分支负责），
-    //   此处不得顺带改速度档 —— 否则键位表「部署期=阵型 / 战中=速度档」与实现不符，
-    //   且玩家按 1 选阵型时会静默把开战后的速度档设成顺手按的那个值。
-    const inDeployPhase = (store.battleDeployPhase as any)?.value ?? (store as any).battleDeployPhase;
-    if (inDeployPhase) return;
-    const idx = parseInt(e.key) - 1;
+  else if (['F1', 'F2', 'F3', 'F4', 'F5'].includes(e.code)) {
+    // 战中 1-5 已归还给手动变阵；F1-F5 与 -/= 负责调速档
+    e.preventDefault();
+    const idx = parseInt(e.code.slice(1), 10) - 1;
     const gears = (store.speedGears as any).value ?? store.speedGears;
     if (gears && gears[idx] !== undefined) {
         if ((store.currentSpeedFactor as any).value !== undefined) {
@@ -474,6 +481,20 @@ const handleKeyDown = (e: KeyboardEvent) => {
         } else {
             (store as any).currentSpeedFactor = gears[idx];
         }
+    }
+  }
+  else if (e.code === 'Minus' || e.code === 'Equal') {
+    const gears = (store.speedGears as any).value ?? store.speedGears;
+    const cur = (store.currentSpeedFactor as any)?.value ?? (store as any).currentSpeedFactor;
+    if (Array.isArray(gears) && gears.length > 0) {
+      let idx = gears.indexOf(cur);
+      if (idx < 0) idx = 1;
+      idx = e.code === 'Minus' ? Math.max(0, idx - 1) : Math.min(gears.length - 1, idx + 1);
+      if ((store.currentSpeedFactor as any).value !== undefined) {
+          (store.currentSpeedFactor as any).value = gears[idx];
+      } else {
+          (store as any).currentSpeedFactor = gears[idx];
+      }
     }
   }
 };
@@ -629,7 +650,7 @@ watch(gameState, (newState, oldState) => {
 html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
 
 #game-container {
-  display: block; width: 100%; height: 100vh; margin: 0; padding: 0; overflow: hidden;
+  display: block; width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden;
   background: var(--color-background-body); color: var(--color-text-primary);
   font-family: var(--font-family);
 }

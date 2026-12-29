@@ -22,11 +22,15 @@
  */
 import * as THREE from 'three';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { clone as skeletonClone } from 'three/examples/jsm/utils/SkeletonUtils.js';
 
-/** 自动发现 `assets/anim/` 下全部 FBX（值 = URL）。
+/** 自动发现 `assets/anim/` 下全部 FBX + `assets/adjutant/` 下全部全息副官骨骼 GLB（值 = URL）。
  *  ⚠ 新增文件需**重启 dev**（`import.meta.glob` 在构建期收集列表）。 */
-export const ANIM_MODEL_FILES = import.meta.glob('../../assets/anim/*.fbx', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
+export const ANIM_MODEL_FILES = {
+  ...(import.meta.glob('../../assets/anim/*.fbx', { eager: true, query: '?url', import: 'default' }) as Record<string, string>),
+  ...(import.meta.glob('../../assets/adjutant/*_adjutant.glb', { eager: true, query: '?url', import: 'default' }) as Record<string, string>),
+} as Record<string, string>;
 
 /** 巡览里的目标**身高**（世界单位）—— 与舰船长度 `SHIP_LEN=18` 同一量级，站一起不显小。 */
 export const ANIM_SHOW_HEIGHT = 22;
@@ -129,6 +133,8 @@ function makeHoloMaterial(src: THREE.Material | undefined): THREE.MeshPhongMater
 export const ANIM_CN: Record<string, string> = {
   walk: '行走动作',
   run: '奔跑动作',
+  deepseek_holo_adjutant: 'DeepSeek 蓝鲸娘（动漫副官 · 4姿态+表情）',
+  frederica_holo_adjutant: '菲列特利加（全息副官 · 4动作）',
 };
 
 /** 逐文件朝向修正（**度**）：Blender 导出的 FBX 常朝 +Z / −Z，与巡览相机不一致时在此登记。
@@ -156,7 +162,7 @@ const registry = new Map<string, AnimModelReg>();
 export function listAnimModelFiles(): string[] {
   return Object.keys(ANIM_MODEL_FILES)
     .map((p) => p.split('/').pop() || '')
-    .filter((f) => /\.fbx$/i.test(f))
+    .filter((f) => /\.(fbx|glb)$/i.test(f))
     .sort();
 }
 
@@ -165,7 +171,7 @@ function urlOf(fileName: string): string | null {
   return null;
 }
 
-/** 取（并在首次调用时排队加载）某个动模的注册表项；返回 null = 文件不在 `assets/anim/` 里。
+/** 取（并在首次调用时排队加载）某个动模的注册表项；返回 null = 文件不在 `assets/anim/` 或 `assets/adjutant/` 里。
  *  与 `shipModels.ts` 同款用法：先拿 reg（可能 loading），组件侧轮询 status。 */
 export function acquireAnimModel(fileName: string): AnimModelReg | null {
   const url = urlOf(fileName);
@@ -174,15 +180,34 @@ export function acquireAnimModel(fileName: string): AnimModelReg | null {
   if (hit) return hit;
   const reg: AnimModelReg = { fileName, url, status: 'loading', clips: [], bones: 0, tris: 0 };
   registry.set(fileName, reg);
-  new FBXLoader().load(
-    url,
-    (obj) => {
-      try { fillReg(reg, obj as unknown as THREE.Group); }
-      catch (err) { reg.status = 'failed'; reg.error = String(err); console.error(`[animModels] ${fileName} 解析失败:`, err); }
-    },
-    undefined,
-    (err) => { reg.status = 'failed'; reg.error = String(err); console.error(`[animModels] ${fileName} 加载失败:`, err); },
-  );
+  if (/\.glb$/i.test(fileName)) {
+    new GLTFLoader().load(
+      url,
+      (gltf) => {
+        try {
+          const root = gltf.scene as unknown as THREE.Group;
+          root.animations = gltf.animations || [];
+          fillReg(reg, root);
+        } catch (err) {
+          reg.status = 'failed';
+          reg.error = String(err);
+          console.error(`[animModels] ${fileName} GLB 解析失败:`, err);
+        }
+      },
+      undefined,
+      (err) => { reg.status = 'failed'; reg.error = String(err); console.error(`[animModels] ${fileName} 加载失败:`, err); },
+    );
+  } else {
+    new FBXLoader().load(
+      url,
+      (obj) => {
+        try { fillReg(reg, obj as unknown as THREE.Group); }
+        catch (err) { reg.status = 'failed'; reg.error = String(err); console.error(`[animModels] ${fileName} 解析失败:`, err); }
+      },
+      undefined,
+      (err) => { reg.status = 'failed'; reg.error = String(err); console.error(`[animModels] ${fileName} 加载失败:`, err); },
+    );
+  }
   return reg;
 }
 

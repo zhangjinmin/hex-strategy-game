@@ -567,7 +567,7 @@ export const useGameStore = defineStore('game', () => {
 
   const isCastingBomb = ref(false);
   const isSidebarCollapsed = ref(false);
-  const gameState = ref<'title' | 'menu' | 'editor' | 'game' | 'strategy' | 'sim'>('title');
+  const gameState = ref<'title' | 'menu' | 'editor' | 'game' | 'strategy' | 'sim' | 'v2skirmish' | 'v2sandbox' | 'strategyV2Setup' | 'strategyV2'>('title');
   const menuTab = ref<'battle' | 'barracks' | 'command'>('battle');
   const strategyTab = ref<'starmap' | 'battle' | 'command' | 'barracks'>('starmap');
 

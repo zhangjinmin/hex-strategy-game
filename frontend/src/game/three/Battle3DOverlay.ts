@@ -4961,8 +4961,22 @@ export class Battle3DOverlay {
         // 兜底：无朝向时退回"移动向量优先"（保持旧语义，静止则维持当前朝向）
         targetYaw = moving ? Math.atan2(-mvX, -mvZ) : entry.yaw;
       }
+      const prevYaw = entry.yaw;
       entry.yaw = hasFacing ? targetYaw : approachAngle(entry.yaw, targetYaw, SHIP_TURN_RATE * dt);
+      g.rotation.order = 'YXZ';
       g.rotation.y = entry.yaw;
+      // [厚重感 3D 压弯侧倾] 转向时沿纵轴沉稳压倾（重舰 6° / 轻舰 14°），回正平滑阻尼
+      const dyaw = Math.atan2(Math.sin(entry.yaw - prevYaw), Math.cos(entry.yaw - prevYaw));
+      const yawVel = dt > 1e-4 ? dyaw / dt : 0;
+      const clsCn = String(u.classType || '');
+      const isHeavy = clsCn.includes('战列') || clsCn.includes('battleship') || clsCn.includes('空母') || clsCn.includes('carrier') || clsCn.includes('补给') || clsCn.includes('supply');
+      const maxBank = isHeavy ? 0.11 : 0.24;
+      const targetRoll = Math.max(-maxBank, Math.min(maxBank, -yawVel * (isHeavy ? 0.45 : 0.65)));
+      const curRoll = Number((entry as any).roll) || 0;
+      const rollBlend = Math.min(1, dt * (isHeavy ? 2.4 : 4.2));
+      const nextRoll = curRoll + (targetRoll - curRoll) * rollBlend;
+      (entry as any).roll = nextRoll;
+      g.rotation.z = nextRoll;
       entry.lastX = x;
       entry.lastZ = z;
 
@@ -5017,8 +5031,11 @@ export class Battle3DOverlay {
         const on = gk > 0.05;
         if (_efx.flame.visible !== on) { _efx.flame.visible = on; _efx.glow.visible = on; }
         if (on) {
-          setEngineGlowOpacity(_efx.flame, ENGINE_FX_OPACITY.flame * gk);
-          setEngineGlowOpacity(_efx.glow, ENGINE_FX_OPACITY.glow * gk);
+          // [厚重感引擎推力反馈] 巡航待机保留微光，加速/机动时引擎尾焰显著增强
+          const spd = Math.max(Math.abs(Number((u as any)._stationSpeed) || 0), Math.abs(Number((fleet as any)._driveSpeed) || 0));
+          const thrustBoost = 0.45 + Math.min(0.85, spd * 2.2);
+          setEngineGlowOpacity(_efx.flame, Math.min(1, ENGINE_FX_OPACITY.flame * gk * thrustBoost));
+          setEngineGlowOpacity(_efx.glow, Math.min(1, ENGINE_FX_OPACITY.glow * gk * (0.65 + thrustBoost * 0.45)));
         }
       }
 

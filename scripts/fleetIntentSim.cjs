@@ -109,7 +109,15 @@ check('legacy contract is not silently restored (facingAngle must not be re-boun
   //     ③ 每舰位置不同 ⇒ 旋转分量不同 ⇒ **每舰朝向各不相同**
   // 新契约：舰首朝向直接取舰队姿态 `facingSmooth`（刚体 heading）。
   //   战舰允许惯性滑行（速度 ≠ 舰首方向）—— 这是"重"的体现，不是要修的侧滑。
-  assert.match(sceneSource, /const _wantH = fleet\.facingSmooth \?\? fleet\.facingAngle \?\? fAngle;/);
+  //   [战术运动 v2] 舰首朝向 = 舰体姿态：在岗/编队机动跟舰队朝向（全队一起转舵），
+  //   换阵/归位时朝目标站位（主引擎沿舰首推进）；舰队阵面 = 刚体 heading 单一真源。
+  assert.match(sceneSource, /formFacing = _driveOut\.state\.heading;/);
+  assert.match(sceneSource, /stepFleetDrive\(/);
+  assert.match(sceneSource, /stepStation\(/);
+  const stationSrc = fs.readFileSync('./frontend/src/game/tacticalMotion/formationStations.ts', 'utf8');
+  assert.match(stationSrc, /want = Number\.isFinite\(fleetHeading\) \? fleetHeading : heading/, '在岗舰首 = 舰队朝向');
+  assert.match(stationSrc, /want = toSlot/, '换阵/归位时舰首朝目标站位');
+  assert.doesNotMatch(sceneSource, /const _wantH = fleet\.facingSmooth/);
   // 负向守卫：位移差分路径必须彻底移除（回退即"朝向乱"复发）
   assert.doesNotMatch(sceneSource, /_wantH\s*=\s*\(_rigid[\s\S]{0,80}Math\.atan2\(_dy, _dx\)/,
     'displacement-diff heading path must stay removed (v74)');

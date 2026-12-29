@@ -58,6 +58,7 @@ export function computeCombatModifiers(skills: Skill[]): CombatModifiers {
           case 'mobility_bonus':  result.mobility *= (1 + effect.value); break;
           case 'command_bonus':   result.command *= (1 + effect.value); break;
           case 'casualty_reduce': result.casualtyReduce *= (1 + effect.value); break;
+          case 'ambush_bonus':    result.ambush += effect.value; break;
           // v33：三维新增（全部走"加值"语义，需与 clamp 一起看）
           case 'formation_collapse_resist': result.collapseResist += effect.value; break;
           case 'weapon_fire_bonus':         result.weaponFire *= (1 + effect.value); break;

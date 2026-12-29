@@ -843,7 +843,7 @@ check('L1 与逐帧循环共用 formationLayout 的 rotateOffsetPx（唯一旋�
   const l1 = scene.slice(scene.indexOf('private placeUnitsAtFormationSlots(fleet: any): void {'), scene.indexOf('// 保留旧方法供可能的回退'));
   const loopBlock = scene.slice(scene.indexOf('const rawSlot = (typeof u.formationSlot'), scene.indexOf('const targetUnitY = fleet.y + ry;'));
   return l1.includes('rotateOffsetPx(cell[0] * spacing, cell[1] * spacing, facing, 1)')
-    && loopBlock.includes('const [rx, ry] = rotateOffsetPx(ox, oy, _ff, _ctK);');
+    && loopBlock.includes('const [rx, ry] = rotateOffsetPx(cell[0] * formSpacing, cell[1] * formSpacing, (fleet.formFacing ?? fleet.facingSmooth ?? 0), 1);');
 });
 check('建舰路径（演习/战役）都调用 L1，且开战前有一次「按最终阵型重摆」', () => {
   const hits = scene.match(/this\.placeUnitsAtFormationSlots\(/g) || [];

@@ -31,11 +31,11 @@ export interface ActiveEffect {
 // ── 实例化 ──
 
 export function createCPState(commanderCommand: number): CPState {
-  const baseCP = 3 + Math.floor(commanderCommand / 25); // 统帅100→7CP, 统帅50→5CP
+  const baseCP = 5 + Math.floor(commanderCommand / 30); // 统帅90+→8CP, 统帅50→6CP
   return {
     maxCP: baseCP,
     currentCP: baseCP,
-    recoveryRate: 1 / 15, // 每15秒恢复1CP
+    recoveryRate: 1 / 6, // 每6秒恢复1CP，支撑高频基础战术令博弈
     cooldowns: {},
     effects: [],
   };

@@ -37,6 +37,27 @@
       </div>
       <div class="gh-tip">左键旋转 · 滚轮缩放 · 右键平移 · <b>单击舰船 / 建筑可选中，调朝向 · 姿态 · 动画</b></div>
       <div class="gh-yaw">
+        <span class="gh-fx-label">模型画质档：</span>
+        <button
+          v-for="lv in DETAIL_LEVELS"
+          :key="lv.id"
+          :data-gallery-detail="lv.id"
+          :class="{ active: galleryDetail === lv.id }"
+          @click="setGalleryDetail(lv.id)"
+        >
+          {{ lv.label }}
+        </button>
+        <span class="gh-fx-label gh-yaw-gap">资产视图：</span>
+        <button
+          data-gallery-legacy-toggle
+          :class="{ active: showLegacyArchive }"
+          title="默认隐藏已实测重复/废稿/被取代的旧版通用舰，点此可展开核对"
+          @click="toggleLegacyArchive"
+        >
+          {{ showLegacyArchive ? `显示全部（含归档旧模 ${legacyHiddenCount}）` : `纯净去重视图（已隐 ${legacyHiddenCount} 旧模）` }}
+        </button>
+      </div>
+      <div class="gh-yaw">
         <span class="gh-fx-label">
           <template v-if="yawSelKind === 'prop'">建筑姿态：绕 X 轴 = <b>竖起来</b>，绕 Y 轴 = 朝向：</template>
           <template v-else>朝向修正（选中舰船，看橙色尾焰应在<b>舰体最后端</b>）：</template>
@@ -45,6 +66,8 @@
           <b class="gh-yaw-name">{{ yawSel }}</b>
           <span class="gh-yaw-val">朝向 {{ yawDeg }}°</span>
           <button v-for="d in [0, 90, 180, 270, -90]" :key="'y' + d" :class="{ active: yawDeg === d }" @click="setYaw(d)">{{ d }}°</button>
+          <button v-if="yawSelKind === 'ship'" class="gh-yaw-save" @click="saveYawRuntime">💾 保存朝向（即时生效）</button>
+          <button v-if="yawSelKind === 'ship'" @click="resetYawRuntime">↺ 恢复默认</button>
           <button class="gh-yaw-copy" @click="copyYawLine">📋 复制配置行</button>
         </template>
         <span v-else class="gh-yaw-hint">（未选中 · 在 3D 视图里单击任意舰船 / 建筑）</span>
@@ -73,7 +96,19 @@
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { listShipModelFiles, acquireShipModelByFiles, ensureShipFxAnchors, FLAGSHIP_MODEL_ALIAS, getShipModelYawFix, setShipModelDetail, type ShipModelReg } from '../../game/three/shipModels';
+import {
+  listShipModelFiles,
+  acquireShipModelByFiles,
+  ensureShipFxAnchors,
+  FLAGSHIP_MODEL_ALIAS,
+  getShipModelYawFix,
+  saveShipModelYawOverride,
+  resetShipModelYawOverride,
+  setShipModelDetail,
+  isLegacyOrDuplicateShipFile,
+  isSupersededGenericShipFile,
+  type ShipModelReg,
+} from '../../game/three/shipModels';
 import { useSettingsStore } from '../../store/settingsStore';
 // 3D 建筑（战场设施）：assets/scene/ 下的 GLB——巡览内单开一个板块，命名与战场一致
 import { listScenePropFiles, acquireScenePropByFiles, buildScenePropFromModel, getScenePropSlotOf, resolveScenePropConfig, advanceScenePropSpin, type ScenePropReg } from '../../game/three/sceneProps';
@@ -136,6 +171,34 @@ const failedCount = ref(0);
 const loadingCount = ref(0);
 const totalTris = ref(0);
 const avgTris = ref(0);
+
+const DETAIL_LEVELS: ReadonlyArray<{ id: 'high' | 'medium' | 'low'; label: string }> = [
+  { id: 'high', label: '高 · 原模' },
+  { id: 'medium', label: '中 · LOD1' },
+  { id: 'low', label: '低 · LOD2' },
+];
+const galleryDetail = ref<'high' | 'medium' | 'low'>('high');
+const showLegacyArchive = ref(false);
+const legacyHiddenCount = ref(0);
+
+function setGalleryDetail(level: 'high' | 'medium' | 'low') {
+  if (galleryDetail.value === level) return;
+  galleryDetail.value = level;
+  let updatedStore = false;
+  try {
+    const st = useSettingsStore() as any;
+    if (st.getShipModelDetailValue() !== level) {
+      st.shipModelDetail = level;
+      updatedStore = true;
+    }
+  } catch { /* 独立模式忽略 */ }
+  if (!updatedStore) applyShipDetail(level);
+}
+
+function toggleLegacyArchive() {
+  showLegacyArchive.value = !showLegacyArchive.value;
+  rebuildGalleryLayoutAndShips();
+}
 
 let renderer: THREE.WebGLRenderer | null = null;
 let scene: THREE.Scene | null = null;
@@ -276,7 +339,47 @@ for (const a of admiralsData as any[]) { if (a.flagshipName) flagshipNameToAdmir
 
 const CLASS_CN: Record<string, string> = {
   battleship: '战列舰', fast_battleship: '高速战列舰', cruiser: '巡洋舰',
-  destroyer: '驱逐舰', carrier: '航母', supply: '补给运输舰', fighter: '舰载机',
+  destroyer: '驱逐舰', corvette: '护卫艇', engineering: '工程维修舰', builder: '轨道建造舰',
+  carrier: '航母', supply: '补给运输舰', fighter: '舰载机',
+};
+
+const HD_SHIP_DISPLAY_META: Record<string, { faction: Faction; kind: 'generic' | 'flagship'; title: string; shipType: string }> = {
+  hd_imp_standard_battle: { faction: 'empire', kind: 'generic', title: '帝国·标准战列舰', shipType: 'battleship' },
+  hd_imp_battle_1: { faction: 'empire', kind: 'generic', title: '帝国·战列舰（旧重复）', shipType: 'battleship' },
+  hd_imp_carrier: { faction: 'empire', kind: 'generic', title: '帝国·宇宙母舰', shipType: 'carrier' },
+  hd_imp_cruiser: { faction: 'empire', kind: 'generic', title: '帝国·巡洋舰', shipType: 'cruiser' },
+  hd_imp_destroyer: { faction: 'empire', kind: 'generic', title: '帝国·驱逐舰', shipType: 'destroyer' },
+  hd_imp_corvette: { faction: 'empire', kind: 'generic', title: '帝国·Ⅰ型护卫艇', shipType: 'corvette' },
+  hd_imp_corvette2_: { faction: 'empire', kind: 'generic', title: '帝国·Ⅱ型护卫艇', shipType: 'corvette' },
+  hd_imp_valkyrie: { faction: 'empire', kind: 'generic', title: '帝国·王尔古雷舰载机', shipType: 'fighter' },
+  hd_imp_transport: { faction: 'empire', kind: 'generic', title: '帝国·补给运输舰', shipType: 'supply' },
+  hd_imp_builder: { faction: 'empire', kind: 'generic', title: '帝国·轨道建造舰', shipType: 'builder' },
+  hd_imp_flag_1: { faction: 'empire', kind: 'flagship', title: '伯伦希尔（老版·HD重复归档）', shipType: 'battleship' },
+  hd_imp_flag_3: { faction: 'empire', kind: 'flagship', title: '帝国Ⅲ型战列旗舰', shipType: 'battleship' },
+  hd_imp_flag_4: { faction: 'empire', kind: 'flagship', title: '帝国Ⅳ型重装旗舰', shipType: 'battleship' },
+  hd_imp_flag_6: { faction: 'empire', kind: 'flagship', title: '帝国Ⅵ型突击旗舰', shipType: 'battleship' },
+  hd_imp_flag_7: { faction: 'empire', kind: 'flagship', title: '帝国Ⅶ型近卫旗舰', shipType: 'battleship' },
+  hd_imp_flag_double: { faction: 'empire', kind: 'flagship', title: '帝国双体联装旗舰', shipType: 'battleship' },
+  hd_imp_kircheis_6: { faction: 'empire', kind: 'flagship', title: '巴尔巴洛沙（HD低精重复归档）', shipType: 'battleship' },
+  hd_imp_meuller: { faction: 'empire', kind: 'flagship', title: '帕西法尔（HD低精重复归档）', shipType: 'battleship' },
+  hd_fpa_battle_2: { faction: 'alliance', kind: 'generic', title: '同盟·标准战列舰', shipType: 'battleship' },
+  hd_fpa_battle_3: { faction: 'alliance', kind: 'generic', title: '同盟·重装战列舰', shipType: 'battleship' },
+  hd_fpa_carrier: { faction: 'alliance', kind: 'generic', title: '同盟·宇宙母舰', shipType: 'carrier' },
+  hd_fpa_cruiser: { faction: 'alliance', kind: 'generic', title: '同盟·巡洋舰', shipType: 'cruiser' },
+  hd_fpa_destroyer: { faction: 'alliance', kind: 'generic', title: '同盟·驱逐舰', shipType: 'destroyer' },
+  hd_fpa_corvette_1: { faction: 'alliance', kind: 'generic', title: '同盟·轻型护卫艇', shipType: 'corvette' },
+  hd_fpa_spartinian: { faction: 'alliance', kind: 'generic', title: '同盟·斯巴达尼恩舰载机', shipType: 'fighter' },
+  hd_fpa_cargo: { faction: 'alliance', kind: 'generic', title: '同盟·补给运输舰', shipType: 'supply' },
+  hd_fpa_engineering: { faction: 'alliance', kind: 'generic', title: '同盟·轨道工程维修舰', shipType: 'engineering' },
+  hd_fpa_flagship2: { faction: 'alliance', kind: 'flagship', title: '同盟Ⅱ型指挥旗舰', shipType: 'battleship' },
+  hd_fpa_flagship3: { faction: 'alliance', kind: 'flagship', title: '同盟Ⅲ型指挥旗舰', shipType: 'battleship' },
+  hd_fpa_flagship4: { faction: 'alliance', kind: 'flagship', title: '同盟Ⅳ型指挥旗舰', shipType: 'battleship' },
+  hd_fpa_flagship5: { faction: 'alliance', kind: 'flagship', title: '同盟Ⅴ型指挥旗舰', shipType: 'battleship' },
+  hd_fpa_flagship6: { faction: 'alliance', kind: 'flagship', title: '同盟Ⅵ型指挥旗舰', shipType: 'battleship' },
+  hd_fpa_flagship7: { faction: 'alliance', kind: 'flagship', title: '同盟Ⅶ型指挥旗舰', shipType: 'battleship' },
+  hd_fpa_flagship8: { faction: 'alliance', kind: 'flagship', title: '同盟Ⅷ型指挥旗舰', shipType: 'battleship' },
+  hd_hperiod: { faction: 'alliance', kind: 'flagship', title: '休伯利安（HD旧归档）', shipType: 'battleship' },
+  hd_untitled: { faction: 'alliance', kind: 'flagship', title: '自由级突击指挥舰', shipType: 'battleship' },
 };
 const FACTION_CN: Record<string, string> = { empire: '帝国', alliance: '同盟' };
 
@@ -296,43 +399,96 @@ interface ShipInfo {
   x: number; z: number;   // 预计算世界坐标
 }
 
-/** 由文件名解析阵营/类别/中文名/头像（阵营对旗舰取拥有提督的 faction，而非文件名字符串） */
+const CROSSOVER_FLAGSHIP_CN: Record<string, { title: string; sub: string }> = {
+  NC1701: { title: '进取号 (NCC-1701)', sub: '星际迷航 · 跨次元特别收藏旗舰' },
+  StarDestroyer: { title: '帝国歼星舰', sub: '星球大战 · 跨次元特别收藏旗舰' },
+  MillenniumFalcon: { title: '千年隼号', sub: '星球大战 · 跨次元特别收藏旗舰' },
+  BirdofPrey: { title: '克林贡猛禽战舰', sub: '星际迷航 · 跨次元特别收藏旗舰' },
+  Yamato2205: { title: '宇宙战舰大和号', sub: '宇宙战舰大和号 2205 · 跨次元收藏旗舰' },
+};
+
+/** 由文件名解析阵营/类别/中文名/头像（阵营对旗舰取拥有提督的 faction，同时识别 HD 包与跨次元收藏舰！） */
 function resolveShip(fileName: string): Omit<ShipInfo, 'x' | 'z'> {
   const base = fileName.replace(/\.glb$/i, '');
 
-  // 专属旗舰：flagship_{key}.glb → 查 FLAGSHIP_MODEL_ALIAS 得中文名 → 查提督阵营
+  // 专属旗舰：flagship_{key}.glb → 先查跨次元收藏 → 再查 FLAGSHIP_MODEL_ALIAS → 查提督阵营
   const fsMatch = base.match(/^flagship_(.+)$/);
   if (fsMatch) {
-    const cn = flagshipKeyToCn[fsMatch[1]];
+    const key = fsMatch[1];
+    if (CROSSOVER_FLAGSHIP_CN[key]) {
+      const meta = CROSSOVER_FLAGSHIP_CN[key];
+      return {
+        fileName, faction: 'neutral', kind: 'flagship',
+        title: meta.title, sub: meta.sub, shipType: 'battleship',
+      };
+    }
+    const cleanKey = key.replace(/_new$/i, '');
+    const cn = flagshipKeyToCn[key] || flagshipKeyToCn[cleanKey];
     if (cn) {
       const adm = flagshipNameToAdmiral[cn];
       const faction: Faction = adm ? (adm.faction === 'empire' ? 'empire' : adm.faction === 'alliance' ? 'alliance' : 'neutral') : 'neutral';
+      const isDualEra = cleanKey === 'brunhild' || cleanKey === 'hyperion';
+      const title = isDualEra
+        ? (key.endsWith('_new') ? `${cn}（新版·DNT）` : `${cn}（老版·OVA）`)
+        : cn;
+      const eraSub = isDualEra ? (key.endsWith('_new') ? '新版动画' : '老版动画') : '';
       return {
-        fileName, faction, kind: 'flagship', title: cn,
-        sub: adm ? `${adm.name} 座舰` : '专属旗舰',
+        fileName, faction, kind: 'flagship', title,
+        sub: adm ? (eraSub ? `${adm.name} 座舰 · ${eraSub}` : `${adm.name} 座舰`) : '专属旗舰',
         portrait: adm ? getPortrait(adm.imageId) : undefined,
-        shipType: 'battleship',  // 旗舰体型按战列舰
-        flagshipName: cn,        // 用于查 FLAGSHIP_LENGTH 专属长度
+        shipType: 'battleship',
+        flagshipName: cn,
       };
     }
-    return { fileName, faction: 'neutral', kind: 'flagship', title: `专属旗舰·${fsMatch[1]}`, sub: fileName, shipType: 'battleship' };
+    return { fileName, faction: 'neutral', kind: 'flagship', title: `专属旗舰·${key}`, sub: fileName, shipType: 'battleship' };
+  }
+
+  // 精准匹配制式硬表面舰船包（准确舰种长度，修复工程舰/建造舰/护卫艇比例失调）
+  if (HD_SHIP_DISPLAY_META[base]) {
+    const m = HD_SHIP_DISPLAY_META[base];
+    return {
+      fileName, faction: m.faction, kind: m.kind,
+      title: m.title, sub: fileName, shipType: m.shipType,
+    };
+  }
+  if (/^hd_imp_/i.test(base)) {
+    const isFlag = /flag|kircheis|meuller/i.test(base);
+    return {
+      fileName, faction: 'empire', kind: isFlag ? 'flagship' : 'generic',
+      title: `帝国制式·${base.replace(/^hd_imp_/i, '')}`, sub: fileName,
+      shipType: /valkyrie/i.test(base) ? 'fighter' : (/corvette/i.test(base) ? 'corvette' : (/builder/i.test(base) ? 'builder' : (/transport/i.test(base) ? 'supply' : (/destroyer/i.test(base) ? 'destroyer' : (/cruiser/i.test(base) ? 'cruiser' : 'battleship'))))),
+    };
+  }
+  if (/^hd_(fpa_|hperiod)/i.test(base)) {
+    const isFlag = /flagship|hperiod/i.test(base);
+    return {
+      fileName, faction: 'alliance', kind: isFlag ? 'flagship' : 'generic',
+      title: `同盟制式·${base.replace(/^hd_fpa_/i, '')}`, sub: fileName,
+      shipType: /spartinian/i.test(base) ? 'fighter' : (/corvette/i.test(base) ? 'corvette' : (/engineering/i.test(base) ? 'engineering' : (/cargo/i.test(base) ? 'supply' : (/destroyer/i.test(base) ? 'destroyer' : (/cruiser/i.test(base) ? 'cruiser' : 'battleship'))))),
+    };
   }
 
   const facMatch = base.match(/^(empire|alliance)_(.+)$/);
   if (facMatch) {
     const faction = facMatch[1] as Faction;
     const clsKey = facMatch[2];
+    if (clsKey === 'leda2') {
+      return { fileName, faction: 'alliance', kind: 'flagship', title: '同盟·列达Ⅱ号', sub: fileName, shipType: 'cruiser' };
+    }
+    if (clsKey === 'battleship121') {
+      return { fileName, faction: 'alliance', kind: 'generic', title: '同盟·战列舰（旧测试稿）', sub: fileName, shipType: 'battleship' };
+    }
     const cls = CLASS_CN[clsKey] || clsKey;
     return {
       fileName, faction, kind: 'generic',
       title: `${FACTION_CN[facMatch[1]]}·${cls}`, sub: fileName,
-      shipType: clsKey,  // 如 battleship / carrier / destroyer …
+      shipType: clsKey,
     };
   }
 
   if (CLASS_CN[base]) return { fileName, faction: 'neutral', kind: 'generic', title: `通用·${CLASS_CN[base]}`, sub: fileName, shipType: base };
 
-  return { fileName, faction: 'neutral', kind: 'other', title: base, sub: '（数据无对应）' };
+  return { fileName, faction: 'neutral', kind: 'other', title: base, sub: '（扩展自定义模型）' };
 }
 
 /** 3D 建筑（assets/scene/）→ 巡览条目。
@@ -376,13 +532,15 @@ function resolveAnimModel(fileName: string): Omit<ShipInfo, 'x' | 'z'> {
 }
 
 /** 分组定义（按顺序首次命中归类；最后一条为兜底）*/
-const GROUPS: { title: string; faction: Faction; test: (s: Omit<ShipInfo, 'x' | 'z'>) => boolean }[] = [  { title: '通用战舰 · 银河帝国', faction: 'empire', test: s => s.kind === 'generic' && s.faction === 'empire' },
+const GROUPS: { title: string; faction: Faction; test: (s: Omit<ShipInfo, 'x' | 'z'>) => boolean }[] = [
+  { title: '通用战舰 · 银河帝国', faction: 'empire', test: s => s.kind === 'generic' && s.faction === 'empire' },
   { title: '通用战舰 · 自由行星同盟', faction: 'alliance', test: s => s.kind === 'generic' && s.faction === 'alliance' },
   { title: '专属旗舰 · 银河帝国', faction: 'empire', test: s => s.kind === 'flagship' && s.faction === 'empire' },
   { title: '专属旗舰 · 自由行星同盟', faction: 'alliance', test: s => s.kind === 'flagship' && s.faction === 'alliance' },
+  { title: '跨次元特别收藏 · 旗舰', faction: 'neutral', test: s => s.kind === 'flagship' && s.faction === 'neutral' },
   { title: '3D 建筑 · 战场设施', faction: 'building', test: s => s.kind === 'building' },
   { title: '动作模型 · 带动画', faction: 'neutral', test: s => s.kind === 'anim' },
-  { title: '未分类 / 数据无对应', faction: 'neutral', test: () => true },
+  { title: '其他扩展模型', faction: 'neutral', test: () => true },
 ];
 
 /** 标签条目：DOM + 世界锚点；ship=true 表示舰船标签（换档时需清除，区块标题/建筑标签保留） */
@@ -524,7 +682,12 @@ function placeShip(reg: ShipModelReg) {
   let ratio = lenMeters / BATTLESHIP_M;
   if (ratio > 1) ratio = 1 + Math.sqrt(ratio - 1) * 0.67; // 超长舰压缩
   if (ratio < 0.22) ratio = 0.22;                          // 超小舰可见下限
-  const s = (SHIP_LEN * ratio) / (Math.max(size.x, size.y, size.z) || 1);
+  // 工程维修舰/轨道建造舰等近似正方体短粗结构：按体积观感微压系数，避免视觉膨胀压倒旁边驱逐舰
+  const maxDim = Math.max(size.x, size.y, size.z) || 1;
+  if (Math.min(size.x, size.y) / maxDim > 0.45 && (info.shipType === 'engineering' || info.shipType === 'builder' || info.shipType === 'corvette')) {
+    ratio *= 0.72;
+  }
+  const s = (SHIP_LEN * ratio) / maxDim;
 
   // 阵营色（旗舰取拥有提督阵营，修掉此前按文件名字符串误判的蓝色 bug）
   const color = COLOR[info.faction];
@@ -808,6 +971,21 @@ function setYaw(d: number) {
   if (g) g.rotation.y = THREE.MathUtils.degToRad(d - yawBaseDeg);
 }
 
+/** 将选中舰船的朝向修正即时保存到浏览器持久化存储（星图与 3D 战场立刻按此朝向生效） */
+function saveYawRuntime() {
+  if (!yawSel.value || yawSelKind.value !== 'ship') return;
+  saveShipModelYawOverride(yawSel.value, yawDeg.value);
+  yawCopied.value = `✓ 已保存「${yawSel.value}」朝向 = ${yawDeg.value}°，下次进入星图/战场将即时生效！`;
+}
+
+function resetYawRuntime() {
+  if (!yawSel.value || yawSelKind.value !== 'ship') return;
+  resetShipModelYawOverride(yawSel.value);
+  const def = getShipModelYawFix(yawSel.value);
+  setYaw(def);
+  yawCopied.value = `已恢复「${yawSel.value}」默认朝向 = ${def}°`;
+}
+
 /** 建筑"竖起来"试转（绕 X 轴）。必须**重建**：pitch 改变竖直包围盒，
  *  只改外层 rotation 会让模型陷进地面，重建才能看到真实贴地效果。 */
 function setPropPitch(d: number) {
@@ -1049,11 +1227,58 @@ function applyShipDetail(level: 'high' | 'medium' | 'low') {
 // 挂载 / 卸载
 // ════════════════════════════════════════════════════════════
 
-onMounted(() => {
-  // 应用当前档位（拿不到 store 时不阻断巡览打开）
-  try { setShipModelDetail(useSettingsStore().getShipModelDetailValue()); } catch { /* 用默认档 */ }
+function computeVisibleShipFiles(): string[] {
+  const all = listShipModelFiles();
+  const hidden = all.filter((f) => isLegacyOrDuplicateShipFile(f) || isSupersededGenericShipFile(f));
+  legacyHiddenCount.value = hidden.length;
+  if (showLegacyArchive.value) return all;
+  return all.filter((f) => !isLegacyOrDuplicateShipFile(f) && !isSupersededGenericShipFile(f));
+}
 
-  const shipFiles = listShipModelFiles();
+function rebuildGalleryLayoutAndShips() {
+  for (const g of shipGroups.values()) {
+    scene?.remove(g);
+    g.traverse(o => {
+      if (o instanceof THREE.Mesh || o instanceof THREE.LineSegments) {
+        const mat = o.material;
+        if (Array.isArray(mat)) mat.forEach(mm => mm.dispose()); else mat?.dispose?.();
+      }
+    });
+  }
+  shipGroups.clear();
+  for (const g of propGroups.values()) scene?.remove(g);
+  propGroups.clear();
+  for (const a of animGroups.values()) scene?.remove(a.root);
+  animGroups.clear();
+  placed.clear();
+  fileLayout.clear();
+  for (const lb of labels) lb.el.remove();
+  labels.length = 0;
+  fxTarget = null;
+
+  const visibleShips = computeVisibleShipFiles();
+  shipFileNames.length = 0;
+  shipFileNames.push(...visibleShips);
+  const propFiles = listScenePropFiles();
+  const animFiles = listAnimModelFiles();
+  totalCount.value = visibleShips.length + propFiles.length + animFiles.length;
+
+  const infos = [...visibleShips.map(resolveShip), ...propFiles.map(resolveSceneProp), ...animFiles.map(resolveAnimModel)];
+  computeLayout(infos);
+  acquireShipRegs();
+  startPolling();
+}
+
+onMounted(() => {
+  // 读取当前设置里的画质档（默认 high 高画质原模，不让旧低档残留污染巡览观感）
+  try {
+    galleryDetail.value = useSettingsStore().getShipModelDetailValue();
+  } catch {
+    galleryDetail.value = 'high';
+  }
+  setShipModelDetail(galleryDetail.value);
+
+  const shipFiles = computeVisibleShipFiles();
   shipFileNames.push(...shipFiles);
   const propFiles = listScenePropFiles();
   propCount.value = propFiles.length;
@@ -1101,7 +1326,11 @@ onMounted(() => {
   // 档位热更新：watch 注册放最后（失败也只是没有热更新，不影响打开）
   try {
     const st = useSettingsStore();
-    watch(() => st.getShipModelDetailValue(), (v) => { if (!disposed) applyShipDetail(v); });
+    watch(() => st.getShipModelDetailValue(), (v) => {
+      if (disposed) return;
+      galleryDetail.value = v;
+      applyShipDetail(v);
+    });
   } catch { /* 无 store 时不做热更新 */ }
 });
 
@@ -1129,7 +1358,7 @@ onBeforeUnmount(() => {
   scene?.traverse((o) => {
     const m = o as THREE.Mesh;
     if ((m as any).isMesh || (o as any).isLineSegments) {
-      (m as any).geometry?.dispose?.();
+      // ⚠ 舰船/建筑几何归模块级 shipModelRegistry / scenePropRegistry 共享缓存所有，绝不可在此 dispose，只释放本组件新建材质！
       const mat = (m as any).material;
       if (Array.isArray(mat)) mat.forEach((mm: THREE.Material) => mm.dispose()); else mat?.dispose?.();
     }
@@ -1199,6 +1428,8 @@ onBeforeUnmount(() => {
 }
 .gh-yaw button:hover { border-color: #38bdf8; color: #38bdf8; }
 .gh-yaw button.active { border-color: #1fd28f; color: #1fd28f; background: rgba(31, 210, 143, 0.12); }
+.gh-yaw button.gh-yaw-save { border-color: rgba(52, 211, 153, 0.55); color: #6ee7b7; background: rgba(16, 185, 129, 0.16); }
+.gh-yaw button.gh-yaw-save:hover { border-color: #34d399; color: #a7f3d0; }
 .gh-yaw button.gh-yaw-copy { border-color: rgba(251, 191, 36, 0.45); color: #fbbf24; }
 .gh-yaw button.gh-yaw-copy:hover { border-color: #fbbf24; color: #fde68a; }
 

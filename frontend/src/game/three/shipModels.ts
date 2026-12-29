@@ -127,11 +127,18 @@ export const FLAGSHIP_MODEL_ALIAS: Record<string, string> = {
   '亚斯古里': 'Ashgrimm',   // 法伦海特
   '盘古': 'Pangu',   // 伍兰夫
   '王虎': 'Koenigstiger',   // 毕典菲尔特
-
-
-
-
-  // '盘古': 'pangu', '王虎': 'wanghu', '火龙': 'huolong', …按需登记
+  // ── 跨次元特别收藏船坞 ──
+  '进取号': 'NC1701',
+  '企业号': 'NC1701',
+  'USS进取号': 'NC1701',
+  '帝国歼星舰': 'StarDestroyer',
+  '歼星舰': 'StarDestroyer',
+  '千年隼号': 'MillenniumFalcon',
+  '千年隼': 'MillenniumFalcon',
+  '克林贡猛禽战舰': 'BirdofPrey',
+  '猛禽战舰': 'BirdofPrey',
+  '宇宙战舰大和号': 'Yamato2205',
+  '大和号': 'Yamato2205',
 };
 
 /** ==================== 舰船长度（米）====================
@@ -151,10 +158,59 @@ export const SHIP_LENGTH: Record<string, number> = {
   fast_battleship: 750,   // 高速战列舰（略短，换取机动）
   cruiser: 570,           // 巡洋舰
   destroyer: 260,         // 驱逐舰
-  carrier: 1100,           // 空母（与战列舰相当，载机空间）
+  corvette: 180,          // 轻型护卫艇 / 哨戒艇
+  engineering: 220,       // 轨道工程维修舰（短宽方体结构，严禁按战列舰 900m 缩放）
+  builder: 220,           // 轨道建造舰
+  carrier: 1100,          // 空母（与战列舰相当，载机空间）
   fighter: 15,            // 舰载机：缩小（约为战列舰的 1/75）
   supply: 1800,           // 补给运输舰：加长，为战列舰的 2 倍（后勤舰体型最长）
 };
+
+/**
+ * 已实测确认的重复 / 低精度副本 / 废稿舰船文件（保留磁盘原件不删，默认在建角船坞与巡览主视图隐藏）：
+ * - alliance_battleship121.glb：含未删干净的 Blender 默认 Cube + fpa_battle_2 测试废稿
+ * - hd_imp_battle_1.glb：与 hd_imp_standard_battle.glb 顶点/包围盒 100% 一致的重复导出
+ * - hd_imp_flag_1.glb：老版动画伯伦希尔的低面数重复副本（27,862 面，已有 50,000 面精模 flagship_brunhild.glb）
+ * - hd_hperiod.glb：老版动画休伯利安的低面数拼写错误副本（20,387 面，已有 49,992 面精模 flagship_hyperion.glb）
+ * - hd_imp_kircheis_6.glb：巴尔巴洛沙的旧低精度重复副本（40,950 面，已有 49,938 面精模 flagship_barbarossa.glb）
+ * - hd_imp_meuller.glb：帕西法尔的旧低精度重复副本（33,642 面，已有 50,000 面精模 flagship_Parcivale.glb）
+ *
+ * 注：仅以下 2 组为「新版动画 DNT / 老版动画 OVA」双版本并列保留：
+ * - flagship_brunhild_new.glb（伯伦希尔·新版 DNT）vs flagship_brunhild.glb（伯伦希尔·老版 OVA）
+ * - flagship_hyperion_new.glb（休伯利安·新版 DNT）vs flagship_hyperion.glb（休伯利安·老版 OVA）
+ */
+export const LEGACY_OR_DUPLICATE_SHIP_FILES: ReadonlySet<string> = new Set([
+  'alliance_battleship121.glb',
+  'hd_imp_battle_1.glb',
+  'hd_imp_flag_1.glb',
+  'hd_hperiod.glb',
+  'hd_imp_kircheis_6.glb',
+  'hd_imp_meuller.glb',
+]);
+
+/** 已被 hd_* 硬表面套装在主战场取代的旧版通用杂兵舰（仅作兜底回退，巡览默认收起以免两套并排显得重复） */
+export const LEGACY_GENERIC_SHIP_FILES: ReadonlySet<string> = new Set([
+  'empire_battleship.glb',
+  'empire_carrier.glb',
+  'empire_cruiser.glb',
+  'empire_destroyer.glb',
+  'empire_fighter.glb',
+  'empire_supply.glb',
+  'alliance_battleship.glb',
+  'alliance_carrier.glb',
+  'alliance_cruiser.glb',
+  'alliance_destroyer.glb',
+  'alliance_fighter.glb',
+  'alliance_supply.glb',
+]);
+
+export function isLegacyOrDuplicateShipFile(fileName: string): boolean {
+  return LEGACY_OR_DUPLICATE_SHIP_FILES.has(fileName);
+}
+
+export function isSupersededGenericShipFile(fileName: string): boolean {
+  return LEGACY_GENERIC_SHIP_FILES.has(fileName);
+}
 
 /** 阵营差异化舰种长度（米）：覆盖 SHIP_LENGTH 通用表。
  *  同阵营同舰种体型可以不同——如同盟补给运输舰 1800（2 倍战列），帝国补给舰 900（战列舰级）。
@@ -240,7 +296,8 @@ export function getShipLength(shipType: string, faction?: 'empire' | 'alliance')
 /** 取专属旗舰长度：查 FLAGSHIP_LENGTH 数组，未登记则用 DEFAULT_FLAGSHIP_LENGTH。
  *  用数组而非对象字面量：存在同名旗舰（如"艾亚斯"同属库布斯里与罗波斯），对象 key 会冲突。 */
 export function getFlagshipLength(flagshipName: string): number {
-  const hit = FLAGSHIP_LENGTH.find(e => e.flagship === flagshipName);
+  const cleanName = flagshipName.replace(/（[^）]*）|\([^)]*\)/g, '').trim();
+  const hit = FLAGSHIP_LENGTH.find(e => e.flagship === flagshipName || e.flagship === cleanName);
   return hit ? hit.length : DEFAULT_FLAGSHIP_LENGTH;
 }
 
@@ -284,6 +341,54 @@ export const SHIP_MODEL_DEFAULT_YAW = 180;
 /** 兼容保留（旧接口）：无需翻转 = YAW_FIX 0。两者同时存在时 SHIP_MODEL_YAW_FIX 优先。 */
 export const SHIP_MODEL_NO_FLIP: Record<string, true> = {};
 
+/** 运行时持久化朝向覆盖（在 3D 模型巡览中调好方向点击「保存朝向」后即时生效，无需改代码） */
+const YAW_OVERRIDE_STORAGE_KEY = 'logh_v2_ship_yaw_overrides_v1';
+
+function loadRuntimeYawOverrides(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(YAW_OVERRIDE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export const SHIP_MODEL_YAW_RUNTIME: Record<string, number> = loadRuntimeYawOverrides();
+
+function evictShipRegistryByBaseName(baseName: string): void {
+  for (const [url, reg] of shipModelRegistry.entries()) {
+    if (reg.baseName === baseName) {
+      reg.geo?.dispose();
+      reg.wire?.dispose();
+      shipModelRegistry.delete(url);
+    }
+  }
+}
+
+/** 保存单个舰船模型的朝向修正（度），写入 localStorage 并立刻清除该模型缓存以便下次加载按新朝向烘焙 */
+export function saveShipModelYawOverride(fileName: string, deg: number): void {
+  SHIP_MODEL_YAW_RUNTIME[fileName] = deg;
+  try {
+    localStorage.setItem(YAW_OVERRIDE_STORAGE_KEY, JSON.stringify(SHIP_MODEL_YAW_RUNTIME));
+  } catch {
+    // 忽略配额异常
+  }
+  evictShipRegistryByBaseName(fileName);
+}
+
+/** 清除单个舰船模型的运行时朝向覆盖，恢复默认配置 */
+export function resetShipModelYawOverride(fileName: string): void {
+  delete SHIP_MODEL_YAW_RUNTIME[fileName];
+  try {
+    localStorage.setItem(YAW_OVERRIDE_STORAGE_KEY, JSON.stringify(SHIP_MODEL_YAW_RUNTIME));
+  } catch {
+    // 忽略配额异常
+  }
+  evictShipRegistryByBaseName(fileName);
+}
+
 /** [hd 包] 高精度舰船模型（STL→GLB 转换产物，文件名统一 `hd_` 前缀）。
  *  · 转换脚本已把模型摆成**舰首朝 glTF -Z**（Blender 里舰首 +Y，导出时 Y-up 转换），
  *    因此这批文件**不需要**默认的 180° 翻转 —— 见 `getShipModelYawFix`。
@@ -309,6 +414,8 @@ export function getHdShipModel(factionKey: 'empire' | 'alliance', cls: string, f
 
 /** 解析某文件的最终朝向修正（度）——加载器与巡览标签共用，保证显示与生效一致 */
 export function getShipModelYawFix(fileName: string): number {
+  const rt = SHIP_MODEL_YAW_RUNTIME[fileName];
+  if (rt !== undefined) return rt;
   const v = SHIP_MODEL_YAW_FIX[fileName];
   if (v !== undefined) return v;
   // [hd 包] 转换时已把舰首摆到 glTF -Z ⇒ 不能再套默认 180°

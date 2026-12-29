@@ -32,6 +32,9 @@ export const BATTLE_TRANSIENT_FIELDS: readonly string[] = [
   '_standoffKind', '_standoffTargetId', '_standoffBacking',
   // [v99] 放弃包抄后的"强制转头"闩锁（转回来之前一直有效，跨战局必须复位）
   '_reorientFacing', '_reorientSince',
+  // [战术运动 v2] 舰队驱动状态 / 站位计划键 / 换阵过渡计时 / 逐舰站位状态
+  '_driveSpeed', '_driveOmega', '_slotPlanKey', '_stationTransitUntil', '_formationChangedAt',
+  '_station', '_stationSpeed', '_ctKNow', '_reformActive', '_maxSlotGapNow', '_lastFormationLogAt',
 ];
 
 const TRANSIENT_SET: ReadonlySet<string> = new Set(BATTLE_TRANSIENT_FIELDS);

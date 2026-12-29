@@ -99,72 +99,74 @@ const GENERIC_COMMANDS: CommandAbility[] = [
   },
 ];
 
-// ── 5 个提督专属命令 ──
+// ── 6 个核心提督专属命令（全部完整生效，无置灰半残项）──
 
 const ADMIRAL_COMMANDS: CommandAbility[] = [
   {
     id: 'yang_magic_counter',
     name: '魔术师的反击',
-    description: '舰队5秒无敌并反弹50%伤害，结束后士气+50',
+    description: '打断敌方前摇并令其破防6s，己方5s反伤50%且全军士气+30',
     cpCost: 3,
-    cooldownMs: 300000,
+    cooldownMs: 120000,
     requiresTarget: false,
     targetType: 'self_fleet',
     admiralId: 156, // 杨威利
-    effect: { type: 'reflect', value: 0.5, durationMs: 5000 },
-    partialNote: '反弹50%+减伤50% 已生效；结束后士气+50 由后续版本跟进',
-    // reflect 经 getReflectRatio（反弹）+ getIncomingMultiplier（减伤）双通道落地
+    effect: { type: 'reflect', value: 0.5, durationMs: 6000 },
   },
   {
     id: 'reinhard_roar',
     name: '黄金狮子的咆哮',
-    description: '全军伤害+50%、移速+30%，持续20秒',
+    description: '全军10s伤害+45%、移速+30%，立即打断敌前摇并震慑敌全军士气-20',
     cpCost: 3,
-    cooldownMs: 300000,
+    cooldownMs: 120000,
     requiresTarget: false,
     targetType: 'none',
     admiralId: 81, // 莱因哈特
-    effect: { type: 'damage_boost', value: 0.5, durationMs: 20000 },
-    // getDamageMultiplier（伤害）+ getSpeedMultiplier 内 reinhard_roar 专属 ×1.3（移速）双通道生效
+    effect: { type: 'damage_boost', value: 0.45, durationMs: 10000 },
   },
   {
     id: 'kirscheis_guardian',
     name: '红发的守护',
-    description: '替代莱因哈特承受所有伤害，持续15秒',
+    description: '8s内己方全军减伤45%+护盾，并反弹30%敌方激光火力',
     cpCost: 3,
-    cooldownMs: 240000,
+    cooldownMs: 120000,
     requiresTarget: false,
     targetType: 'self_fleet',
     admiralId: 15, // 吉尔菲艾斯(齐格飞)
-    requireAllyAdmiralId: 81, // 需要莱因哈特同场
-    effect: { type: 'shield', value: 1.0, durationMs: 15000 },
-    partialNote: '护盾全减伤已生效（近似替代承伤）；伤害转移机制由后续版本跟进',
-    // shield=1.0 → getIncomingMultiplier 下限 0.05，近似"替代承伤"
+    effect: { type: 'shield', value: 0.45, durationMs: 8000 },
+  },
+  {
+    id: 'mittermeier_gale',
+    name: '疾风之狼',
+    description: '10s内全舰航速与转向×1.9、无视转向惩罚，绕侧背击伤害激增',
+    cpCost: 2,
+    cooldownMs: 110000,
+    requiresTarget: false,
+    targetType: 'self_fleet',
+    admiralId: 80, // 米达麦亚
+    effect: { type: 'speed_boost', value: 0.9, durationMs: 10000 },
   },
   {
     id: 'bucock_bastion',
     name: '老将的坚壁',
-    description: '舰队速度归零，伤害+20%，防御+50%',
+    description: '10s内自动转入坚壁驻守：全向减伤55%、反击伤害+35%、免疫崩溃',
     cpCost: 2,
-    cooldownMs: 240000,
+    cooldownMs: 120000,
     requiresTarget: false,
     targetType: 'self_fleet',
     admiralId: 136, // 比克古
-    effect: { type: 'shield', value: 0.5, durationMs: 30000 },
-    partialNote: '防御+50%（护盾减伤）已生效；速度归零请手动切换驻守姿态实现',
-    // 护盾减伤经 getIncomingMultiplier 生效；速度归零=玩家切 defend 姿态（引擎内 defend 不移动）
+    effect: { type: 'shield', value: 0.55, durationMs: 10000 },
   },
   {
     id: 'reuenthal_blitz',
     name: '双璧的猛袭',
-    description: '舰队瞬间传送到目标身后，下一击×3暴击',
+    description: '8s内发动高速无畏突击（航速+70%/伤害+40%），立即打断敌前摇并诱发破防',
     cpCost: 3,
-    cooldownMs: 240000,
-    requiresTarget: true,
-    targetType: 'enemy_fleet',
+    cooldownMs: 120000,
+    requiresTarget: false,
+    targetType: 'self_fleet',
     admiralId: 98, // 罗严塔尔
-    effect: { type: 'teleport', value: 3.0, durationMs: 0 },
-    implemented: false, // 需要底层瞬间位移系统（teleport 无 handler），UI 已置灰并给出说明
+    effect: { type: 'damage_boost', value: 0.40, durationMs: 8000 },
   },
 ];
 

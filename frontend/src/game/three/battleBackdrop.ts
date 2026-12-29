@@ -20,7 +20,9 @@ const NEBULA_FRAG = /* glsl */`
   varying vec2 vUv;
 
   float hash(vec3 p){
-    return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453);
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.x + p.y) * p.z);
   }
   float noise(vec3 p){
     vec3 i = floor(p), f = fract(p);

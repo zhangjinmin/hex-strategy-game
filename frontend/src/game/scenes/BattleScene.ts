@@ -23,12 +23,26 @@ import { commandBridge } from '../../services/CommandBridge';
 import { pushFx3d } from '../battle3dFx';
 import { updateSupplyChain, collectAuxShips, moveAuxShips, syncAuxVisual, isSupplyUnit, SUPPLY_SOURCE_RADIUS, SUPPLY_RELAY_RADIUS, SUPPLY_AUX_RADIUS, type SupplyNode, type FleetSupplyInfo, type AuxAsset } from '../SupplyChainSystem';
 import { advanceFormationFacing, headingDistance, leadInterceptPoint, stepShipSlotFollow, slotTrackingMaxSpeed, UNIT_MOTION_LIMITS, UNIT_VIS_TURN_RATE } from '../fleetKinematics';
+// [战术运动 v2] 舰队驱动 / 逐舰站位 / 换阵分配（纯模块，单一真源）
+import { stepFleetDrive, thrustAlignFactor, headingGap, DRIVE_STEER_SPEED_PENALTY } from '../tacticalMotion/fleetDrive';
+import { stepStation, stationLimitsOf, assignStations, stationsValid, formationOmegaCap } from '../tacticalMotion/formationStations';
 import { pickShip, type ShipTargetCandidate } from '../clusterAI';
 import { buildFocusTable, type FocusEntry } from '../fireCoordinator';
 import { combatUnits, hasCombatUnits, targetableUnits } from '../combatRoster';
 // 提督扮演：总指挥判定 / 直接命令拦截 / 任务指令（仅指挥制启用）
 import { pickSupremeCommander, isDirectCommandAllowed, isFormalCommandFleet, pickDirectOrderFleet, DIRECT_COMMAND_TYPES, buildMission, resolveMissionTargets, formatAuthorityIntent, ROLE_LABEL, PLAN_ROLE_LABEL, type Mission } from '../TacticalCommandSystem';
 import { shouldDeactivateFactionAfterFleetLoss } from '../battle/CommandSystem';
+import {
+    createPlayerTacticalState, isFormationLocked, requestManualFormation, releaseFormationLock,
+    castTacticalOrder, isOrderActive, addMomentum, castMomentumUltimate, isUltimateActive,
+    TACTICAL_ORDER_SPECS, type PlayerTacticalState, type TacticalOrderId,
+} from '../battle/PlayerOrderLock';
+import {
+    createTelegraphState, tryStartTelegraph, checkTelegraphCounter, tickTelegraph,
+    dismissSlowMo, isFleetVulnerable, getEmpoweredDmgMul, TELEGRAPH_SPECS,
+    type TelegraphState,
+} from '../battle/TacticalTelegraphSystem';
+import { computeDamageV2 } from '../battle/DamageModelV2';
 // 兵力折算：舰种 HP 表（单一真源）与 500:1 比例尺，正反映射共用
 import {
     SHIP_TYPE_HP, SHIP_SCALE, resolveShipType, resolveClassTypeCn,
@@ -186,6 +200,10 @@ const MISSION_KIND_BY_TYPE: Record<string, MissionKind> = {
     retreat_supply: 'withdraw_supply',
 };
 
+/* ⚠ [战术运动 v2 · 2026-12-15] 以下常量属于 v14~v108 旧运动管线（morph / 紧凑转 / 掉头协议 /
+   slotFlip / 槽位追赶）—— BattleScene.update 的运动与阵型段已整体改走
+   `game/tacticalMotion/{fleetDrive,formationStations}.ts`，**不再消费这些值**。
+   保留仅为若干既有诊断脚本从源码抽取常量的兼容；新逻辑请勿引用。 */
 /** [v14 ③1] 阵型过渡 morph 时长（秒，派单建议 3~5s）。
  *  换阵时保留旧 offsets，按 smoothstep(缓入缓出) 把每 slotIdx 的 (cx,cy) 从旧阵位插到新阵位；
  *  过渡中不响应二次换阵（完成后自动吸附到最新 formKey）；morph 是**运行态叠加**，不污染
@@ -434,15 +452,17 @@ function ringCell(i: number): [number, number] {
 /** [#74 · A2] 演习专属战前部署倒计时（秒）。仅演习（!isCampaign）启用。
  *  [W4.1] 到点**默认不再自动开战**（改为仅提示，等待玩家回车/按钮）；仅当 store.deployAutoStart=true 才自动开战。
  *  战役**不适用**（保持无限等待，且不显示倒计时行）。单一数据源 = store.deployCountdownSec。 */
-/* [v108] 转身窗口暴露：舰队正在转向时，侧面/背面防御进一步下降。
-   判据 `facingRate` 单位 = rad/帧（与 `kinOmegaNow` 同量纲）；0.004 rad/帧 ≈ 13.8°/s，
-   即"正在执行一次实质机动"，不是阵型微抖。倍率 1.15 取在"可感但不改变装甲偏序"的量级
-   （既有后部装甲 1.00~2.00、侧舷攻方 1.25）。 */
+/* [v108 / 战术运动 v2] 转身窗口暴露：舰队正在转向时，侧面/背面防御进一步下降。
+   判据 `facingRate` 单位 = rad/帧@dt=1（= 驱动角速度 omega，与速度档无关）。
+   [v2] 阈值 0.004 → **0.0015**：旧值依赖"掉头协议 6× 快转"才能被大舰触发；
+   新的连续转向模型里战列角速度上限仅 0.00367 rad/帧（低速）~0.002（巡航舵效衰减后），
+   0.004 会让"转身窗口暴露"对所有主力舰永不成立。0.0015 ≈ 战列满转率的 40%，
+   即"确实在做一次实质转向"而非航向微调。倍率 1.15 取在"可感但不改变装甲偏序"的量级。 */
 /* [v108] 情报观测滞回窗口（ms）：见 `rawObserved` 处的完整理由。
    取 1200ms ≈ 72 帧 —— 边界抖动（几百毫秒级）被吃掉，"真跑掉"不会被拖住。 */
 const INTEL_OBSERVE_HOLD_MS = 1200;
 
-const TURN_EXPOSURE_RATE = 0.004;
+const TURN_EXPOSURE_RATE = 0.0015;
 const TURN_EXPOSURE_MUL = 1.15;
 
 const DEPLOY_COUNTDOWN_SEC = 20;
@@ -638,6 +658,11 @@ export class BattleScene extends Phaser.Scene {
 
     // ── 指挥点系统 ──
     private cpState: CPState | null = null;
+    private playerTactical: PlayerTacticalState = createPlayerTacticalState();
+    private telegraphState: TelegraphState = createTelegraphState();
+    private _lastTacticalHudSyncAt = 0;
+    private _lastTelegraphAttemptAt = 0;
+    private _tacticalCallout: { text: string; color: string; ts: number } | null = null;
     private cpCommandMode = false;  // 是否在选目标模式
     private pendingAbilityId: string | null = null;
     /** [2a] 选目标态的合法候选舰队 id 集（3D overlay 拾取/高亮与 2D 拾取共用；退出即清） */
@@ -959,14 +984,25 @@ export class BattleScene extends Phaser.Scene {
                 return;
             }
 
-            // [W5.1] **战中不再手动变阵** —— 解开 `1-5` 双绑定（★控制手感）。
-            //   旧实现：`1-5` 在本处「换阵型」**且** 在 `App.vue:440`「换速度档」两处同时监听
-            //   ⇒ 玩家想调速却把阵型也改了（用户实报「控制手感差」）。
-            //   现约定：**部署期** `1-5` = 阵型（上方 `if (this.deployPhase)` 分支，保持现状）；
-            //          **战中**   `1-5` = 只调速（`App.vue` 单一绑定）。
-            //   战中不再提供手动变阵的理由：阵型在战中由战略层 per-frame 覆写
-            //   （见下方 `fleet.formation = resolveAdmiralDoctrine(...)`，每帧把玩家手动值冲掉）
-            //   ⇒ 手动变阵在战中**无实义**，只与调速抢键。
+            // [Phase 1 旗舰提督强博弈] 恢复战中 1-5 手动变阵（锁定 20s 主权）+ Q/W/E/R 高频战术令 + T 气势大招
+            if (this.store.isPaused || this.store.gameOver) return;
+            const formKeyMap: Record<string, FormationType> = {
+                ONE: 'wedge', TWO: 'line', THREE: 'spindle', FOUR: 'circle', FIVE: 'square',
+            };
+            if (formKeyMap[keyName]) {
+                this.handleManualFormation(formKeyMap[keyName]);
+                return;
+            }
+            if (keyName === 'ZERO') {
+                releaseFormationLock(this.playerTactical);
+                this.pushTacticalCallout('阵型主权已交还参谋托管', '#94a3b8');
+                return;
+            }
+            if (keyName === 'Q') { this.handleTacticalOrder('salvo'); return; }
+            if (keyName === 'W') { this.handleTacticalOrder('hard_turn'); return; }
+            if (keyName === 'E') { this.handleTacticalOrder('fighter_sortie'); return; }
+            if (keyName === 'R') { this.handleTacticalOrder('ecm_burst'); return; }
+            if (keyName === 'T') { this.handleMomentumUltimate(); return; }
         });
         // 意图线Graphics层
         this.intentLines = this.add.graphics().setDepth(25);
@@ -975,6 +1011,26 @@ export class BattleScene extends Phaser.Scene {
         const pFac = this.store.factions.find((f: any) => f.type === 'player');
         const cmd = pFac?.admiralStats?.command || 50;
         this.cpState = createCPState(cmd);
+        this.playerTactical = createPlayerTacticalState();
+        this.telegraphState = createTelegraphState();
+        this._tacticalCallout = null;
+        commandBridge.tacticalHandlers = {
+            onFormation: (f) => this.handleManualFormation(f),
+            onOrder: (id) => this.handleTacticalOrder(id),
+            onUltimate: () => this.handleMomentumUltimate(),
+            onToggleAuto: () => {
+                this.playerTactical.autoDelegate = !this.playerTactical.autoDelegate;
+                this.pushTacticalCallout(
+                    this.playerTactical.autoDelegate ? '已开启参谋长全自动托管' : '已切回旗舰提督主权手操',
+                    this.playerTactical.autoDelegate ? '#94a3b8' : '#38bdf8',
+                );
+            },
+            onToggleSlowMo: () => {
+                this.playerTactical.smartSlowMoEnabled = !this.playerTactical.smartSlowMoEnabled;
+                if (!this.playerTactical.smartSlowMoEnabled) dismissSlowMo(this.telegraphState);
+            },
+            onDismissSlowMo: () => dismissSlowMo(this.telegraphState),
+        };
 
         // 初始化指挥带宽引擎（直连半径随地图缩放：半径的26倍 ≈ 跨越全图1/3）
         this.bwState = createBandwidthState(cmd, this.hexRadius * 26);
@@ -1995,6 +2051,18 @@ export class BattleScene extends Phaser.Scene {
             u.sprite.y = fleet.y + dy;
             // 入场相位（秒，相对 3D 入场事件起点 t0）：按阵位索引线性错开
             u._entryDelay = entryDelayForSlot(slot, n0, spread);
+        }
+        // [战术运动 v2] 重摆位 = 逐舰站位状态复位（速度清零、朝向取阵面）；站位计划键：
+        //   槽号稠密时直接沿用（update 不必再分配），稀疏时留空 ⇒ 下一帧就近分配并规范化槽号。
+        (fleet as any)._slotPlanKey = rankOf
+            ? undefined
+            : `${fleet.formation || 'wedge'}:${n0}:${String(this.hexRadius)}`;
+        (fleet as any)._stationTransitUntil = 0;
+        for (const u of units) {
+            if (!u.sprite) continue;
+            (u as any)._station = null;
+            (u as any).visHeading = facing;
+            u.sprite.rotation = facing;
         }
         // [v104] **摆位即终态：清掉在途 morph**（否则下一帧 morph 插值会覆盖刚摆好的位置）。
         //   病灶（用户实报「卡片写楔形、舰船是斜带」的机制之一）：`_formMorphA/B` 是
@@ -6930,10 +6998,29 @@ export class BattleScene extends Phaser.Scene {
         }
 
         if (this.store.isPaused) {
+            this.syncTacticalHud(time);
             this.renderIntentLines();
             return;
         }
-        const dt = this.store.currentSpeedFactor;
+        // ── Phase 1：敌方战术前摇推进 + 智能战术减速（0.25x 子弹时间）──
+        const realNow = Date.now();
+        const teleTick = tickTelegraph(this.telegraphState, time, realNow);
+        if (teleTick.executed) {
+            this.pushTacticalCallout(
+                `敌军「${teleTick.executed.spec.name}」发动！注意规避`,
+                '#f87171',
+            );
+            (this.store as any).addBattleLog?.({
+                text: `⚠ ${teleTick.executed.fleetName} 完成蓄力，发动【${teleTick.executed.spec.name}】！`,
+                type: 'alert',
+            });
+        }
+        if (!this.deployPhase && time - this._lastTelegraphAttemptAt > 1200) {
+            this._lastTelegraphAttemptAt = time;
+            this.tryTriggerEnemyTelegraph(time, realNow);
+        }
+        const dt = this.store.currentSpeedFactor * teleTick.speedMul;
+        this.syncTacticalHud(time);
         this.hpBarsGraphics.clear();
 
         // ── 指挥点系统：应用效果（CP恢复+效果倒计时+伤害/速度修正）──
@@ -7854,7 +7941,9 @@ export class BattleScene extends Phaser.Scene {
                             emergency: avoiding || _fbCircle,
                         });
                         (fleet as any)._combatFormation = formationCommit.state;
-                        fleet.formation = formationCommit.formation;
+                        if (!this.isPlayerFormationLockedFor(fleet)) {
+                            fleet.formation = formationCommit.formation;
+                        }
                     } else {
                         // 打不过或目标已饱和，保持距离或撤退
                         // v2：劣势方也保持 engaging（距离保持逻辑会自动拉开到理想交战距），
@@ -7871,7 +7960,9 @@ export class BattleScene extends Phaser.Scene {
                             emergency: avoiding || _fbCircle,
                         });
                         (fleet as any)._combatFormation = formationCommit.state;
-                        fleet.formation = formationCommit.formation;
+                        if (!this.isPlayerFormationLockedFor(fleet)) {
+                            fleet.formation = formationCommit.formation;
+                        }
                         if (!avoiding && myPower < enemyPower * 0.3) {
                             // 仅压倒性劣势（非战略层犹豫）才真撤——这是硬条件，与手动/断粮同级
                             fleet.stance = 'fallback';
@@ -7896,7 +7987,9 @@ export class BattleScene extends Phaser.Scene {
                         emergency: false,
                     });
                     (fleet as any)._combatFormation = _towerCommit.state;
-                    fleet.formation = _towerCommit.formation;
+                    if (!this.isPlayerFormationLockedFor(fleet)) {
+                        fleet.formation = _towerCommit.formation;
+                    }
                 } else {
                     fleet.state = 'exploring';
                 }
@@ -8422,7 +8515,9 @@ export class BattleScene extends Phaser.Scene {
                         emergency: ((fleet._avoidUntil as number | undefined) ?? 0) > this.time.now,
                     });
                     (fleet as any)._combatFormation = formationCommit.state;
-                    fleet.formation = formationCommit.formation;
+                    if (!this.isPlayerFormationLockedFor(fleet)) {
+                        fleet.formation = formationCommit.formation;
+                    }
                 }
             }
             
@@ -8686,315 +8781,66 @@ export class BattleScene extends Phaser.Scene {
                     d.flank = (ad > Math.PI * 0.3 && ad <= Math.PI * 0.6) ? 1 : 0;
                 } else { d.ex = null; d.ey = null; d.efa = null; d.adiff = null; d.behind = null; d.flank = null; }
             }
-            // [v47 BACKING-EXIT] 近距脱离 = **舰首仍朝敌、倒退拉开**（拖刀同款语义），不再"掉头逃跑"：
-            //   旧实现 _mPhase=2 把 fAngle 指向身后脱离点 ⇒ 舰队在炮战中现场掉头（用户：还在战斗中
-            //   怎么能转？被追击就不该能转向）；现在位移朝脱离点、舰首钉在敌人方向（下方 rawVX 走倒退通道）。
-            // [v47·P1 双保险] 附加"真实贴脸"闸：phase 陈旧时一旦敌拉开距离，倒退自动解除，
-            //   倒退只存在于"被贴住需要脱开"的真实缠斗距离内（phase2 定义域 <0.5×ideal）。
+            // ═══ [战术运动 v2] 舰队驱动 → 阵型站位的统一管线 ═══════════════════════════════
+            //   取代：brake/turn/reform 相位机、紧凑转横向压缩、阵面冻结/解冻、morph 插值、
+            //         _slotFlip 格位反转、stepShipSlotFollow 槽位追赶预算等一整条补丁链。
+            //   ① 舰队 = 有质量刚体：速度 / 角速度都有加速度上限与临界制动律（fleetDrive）；
+            //   ② 大角度转向按航向对齐度连续掉速回旋（不再「停车 → 原地转 → 重排」三段式）；
+            //   ③ 每舰按本舰种档案留在各自站位（解析槽速前馈）；换阵 = 各舰机动去新站位。
             const _backing = fleet.state === 'engaging'
                 && !!closestEnemyFleet && !isRetreating && fleet.stance !== 'fallback'
-                // 两条来源共用**同一套**"位移≠舰首"语义（必须逐字一致，否则会出现两套倒退行为）：
-                //   ① `_mPhase === 2`：极近脱离（原有通道，判据保持"贴脸"距离）；
-                //   ② `_standoffBacking`：距离保持判定为倒车（v99 StandoffOrder 的 reverse 态）。
-                //      ⚠ 它出现在 d 略小于 idealDist 时，此时距离阈值 0.6 不一定成立，
-                //        所以必须由它自己带过门（不能并入上面的 AND）。
                 && ((((fleet as any)._mPhase === 2) && minFleetDist < this.getIdealEngageDist(fleet) * 0.6)
                     || (fleet as any)._standoffBacking === true);
+
+            // —— 期望航向：有目的地就朝目的地；已到射位则保持当前航向（火控独立，炮塔回转）——
             let fAngle = fleet.facingAngle || 0;
-            // 移动方向（默认与朝向一致；撤退时分离：移动朝补给点，火炮朝敌军）
-            let moveAngle = fAngle;
-            
-            if (distToTarget > 5) { 
+            let desiredHeading: number | null = null;
+            const _retreatWithGuns = isRetreating && isEngaging && !!closestEnemyFleet;
+            if (distToTarget > 5) {
                 fAngle = Math.atan2(fleetTargetY - fleet.y, fleetTargetX - fleet.x);
-                moveAngle = fAngle;
-                // 拖刀战术：撤退时若被追击，火炮朝向敌军但移动方向仍是补给点
-                if (isRetreating && isEngaging && closestEnemyFleet) {
+                if (_retreatWithGuns && closestEnemyFleet) {
                     fAngle = Math.atan2(closestEnemyFleet.y - fleet.y, closestEnemyFleet.x - fleet.x);
-                    // moveAngle 保持朝向 fleetTarget (已经在 distToTarget>5 分支设置好)
                 } else if (_backing && closestEnemyFleet) {
-                    // [v47] 脱离相同理：moveAngle 保持朝脱离点（= 背离敌），舰首改回朝敌
                     fAngle = Math.atan2(closestEnemyFleet.y - fleet.y, closestEnemyFleet.x - fleet.x);
                 }
                 fleet.facingAngle = fAngle;
+                desiredHeading = fAngle;
             } else if (isEngaging && closestEnemyFleet) {
-                // [v72] 已抵达射击位置停船：**火控解算独立于舰首**（结构性修正）。
-                //
-                //   v71 取证（_probe_heading3.mjs 场景2）：本分支把 fAngle 切到「朝敌」，
-                //   而 facingSmooth 以有限角速率去追它 ⇒ 实测舰首在 100 帧内**回转 90°**
-                //   （41.8°→10.3°）。阵面 = 舰首 ⇒ 阵型跟着一起甩 ⇒ 用户实报
-                //   「阵型指向右下角但移动往右上角」「战舰瞬间换个方向」。
-                //
-                //   物理正解：**炮口方向 ≠ 舰首方向**。真实战舰的主炮塔独立转向
-                //   （银英设定：炮塔可回转 360°），舰首朝向由**航行**决定，不由火控决定。
-                //   ⇒ 停船时舰首应**保持当前朝向**（不追敌），只让炮塔转（30 号 §5 的炮塔层待做）。
-                //
-                //   本帧只更新**火控朝向**（供开火射界用），不写 fleet.facingAngle。
-                const _fireAngle = Math.atan2(
-                    closestEnemyFleet.y - fleet.y, closestEnemyFleet.x - fleet.x,
-                );
+                const _fireAngle = Math.atan2(closestEnemyFleet.y - fleet.y, closestEnemyFleet.x - fleet.x);
                 (fleet as any)._fireControlAngle = _fireAngle;   // 火控解算（炮塔消费）
-                // ⚠ 刻意**不改** fAngle / fleet.facingAngle：舰首保持停船时的航向。
                 fAngle = fleet.facingAngle || fAngle;
+                desiredHeading = typeof fleet.facingAngle === 'number' ? fleet.facingAngle : null;
             }
 
-            // 战术控制器是大机动唯一入口：接战锁定时只能倒退脱离；脱战后才会
-            // 依次制动、原地转舰首、重编队、恢复巡航。旧逻辑仍负责小范围索敌和火控。
-            const prevContact: ContactState = (fleet as any)._combatContact ?? {
-                engaged: false, releaseAfter: 2, secondsSinceContact: 2,
-            };
-            const contact = updateContact(prevContact, isEngaging, Math.min(delta, 100) / 1000 * dt);
-            (fleet as any)._combatContact = contact;
-            const prevControl: ManeuverState = (fleet as any)._combatControl ?? { phase: 'cruise', phaseSeconds: 0 };
-            const headingError = Math.abs(Math.atan2(
-                Math.sin(fAngle - (fleet.facingSmooth ?? fAngle)),
-                Math.cos(fAngle - (fleet.facingSmooth ?? fAngle)),
-            ));
-            // 重编完成必须由实际阵面追到新朝向确认，不能靠固定时间提前放行。
-            const previousFormFacing = (fleet as any).formFacing ?? fleet.facingSmooth ?? fAngle;
-            // [v71] reformed 判据**必须同时看「阵面收敛」与「舰船就位」**（原只看阵面）。
-            //   背景：v70 把阵面改成瞬时跳变 ⇒ 阵面瞬时就与 facingSmooth 一致 ⇒ reformed
-            //   立即为真 ⇒ 舰队在舰船还没跟上槽位时就进入 cruise ⇒ 挤压。
-            //   现在阵面回到限速旋转，它会**始终滞后**于 facingSmooth（角速率有上限），
-            //   若沿用 0.015 rad 判据，reform 会拖到超时。
-            //   正解：判据 = 阵面与舰首的**残余角差**收敛到一个与速率匹配的范围
-            //   （相当于"阵面基本跟上了"），**且**各舰到槽位的最大偏差已收敛。
-            const reformed = prevControl.phase === 'reform'
-                && headingDistance(previousFormFacing, fleet.facingSmooth ?? fAngle) <= 0.05
-                && this.maxSlotGap(fleet) <= REFORM_SLOT_GAP_PX;
-            // [v69] 舰种运动学剖面（**必须早于 headingStep 声明** —— const 无 TDZ 提升）。
-            //   按 hullLen²（面积/质量感）加权聚合 ⇒ 8 战列 + 2 驱逐的转向接近纯战列，
-            //   而非被算术平均拉到"中速"。排除 '补给'（运输舰极重会拖垮整队）。
-            //   ⚠ 空编队/纯补给 ⇒ EMPTY_FLEET_PROFILE，退化路径与新表一致不突变。
-            //   [FIX-⑥] 声明位置再次上移到 advanceManeuver 之前：brake 相超时需按舰种刹停时间计算。
+            // —— 驱动初始态（舰队运动学剖面 = 舰种按 hullLen² 加权，真源 shipKinematics）——
             const kinProfile: FleetKinematicsProfile = fleetProfile(fleet.units);
-            // [FIX-⑥] brake 相超时 = 1.2 × 刹停帧数 / 60（秒）。
-            //   刹停帧数 = (vMax − stopped 阈值) / accel；这里用 vMax/accel 略保守（含 0.02 死区）。
-            //   战列：1.2×0.22/0.00042/60 ≈ 10.5s（旧固定值 5s ⇒ 43% 残速就进 turn）。
-            const _brakeTimeoutSec = Math.max(
-                5, 1.2 * kinProfile.vMax / Math.max(1e-6, kinProfile.accel) / 60,
-            );
-            // [FIX-⑤] 近距离缠斗（< 250px）不进入原地转向序列，见 combatControl.ManeuverInput.closeContact。
-            const _closeContact = minFleetDist < 250;
-            const control = advanceManeuver(prevControl, {
-                engaged: contact.engaged,
-                retreatRequested: isRetreating || fleet.stance === 'fallback',
-                headingError,
-                stopped: Math.hypot(fleet.vx ?? 0, fleet.vy ?? 0) < 0.02,
-                reformed,
-                closeContact: _closeContact,
-                brakeTimeoutSec: _brakeTimeoutSec,
-            }, Math.min(delta, 100) / 1000 * dt);
-            const controlOrder = maneuverOrder(control.phase);
-            (fleet as any)._combatControl = control;
-            (fleet as any)._uturn = controlOrder.rotateInPlace;
-            (fleet as any)._uturnJustEnded = prevControl.phase === 'turn' && control.phase === 'reform';
-            // [FIX-①] **转向序列开始时**记录舰首朝向 —— 供 turn→reform 交接帧判定"本次转了多少度"。
-            //   原实现把这一笔记录写在交接帧（下方 formFacing 管理器内），与读取同帧且**读在写之前**：
-            //     · 首次掉头 `_reformFromFacing` 仍为 undefined ⇒ flipMag=0 ⇒ 不镜像 ⇒ 全队横穿阵型换位；
-            //     · 之后比较的是"上一次掉头开始时的朝向"⇒ 用上一次的转角决定这一次是否镜像。
-            //   现在：「本轮机动开始（进入 brake）」记一次，「出 turn 相」比较一次，语义即"本次转角"。
-            //   ⚠ 起点必须取 **brake 入口**而不是 turn 入口：brake 相期间舰首仍在按常规速率旋转
-            //     （战列 ~12.6°/s，刹停 7.9s 可吃掉 ~100°），从 turn 入口量会低估总转角
-            //     ⇒ 180° 掉头可能只量到 80° ⇒ 又不镜像。
-            //   ⚠ 必须记 `facingSmooth`（舰首），不是 formFacing：turn 相期间 formFacing 被冻结，
-            //     拿它比较恒为 0（旧实现正是因此才写成"比上一轮"）。
-            {
-                const _prevPhase = prevControl.phase;
-                const _startedWheel = (control.phase === 'brake' && _prevPhase !== 'brake' && _prevPhase !== 'turn')
-                    || (control.phase === 'turn' && _prevPhase !== 'turn' && _prevPhase !== 'brake');
-                if (_startedWheel) {
-                    (fleet as any)._reformFromFacing = typeof fleet.facingSmooth === 'number'
-                        ? fleet.facingSmooth
-                        : (fleet.facingAngle ?? fAngle);
-                }
-            }
-
-            // [R10-B1] FIX-3 限速航向角：把"本帧瞬时确定的方向"平滑为有限角速度。两个同速率平滑器：
-            //   · `fleet.heading`      = 平滑后的**位移航向**（moveAngle）⇒ 驱动位移方向 ⇒ 舰队走弧线，
-            //     不再是"位移瞬变 + 舰首慢追"的错位（R1 复盘的"横移"主因）；
-            //   · `fleet.facingSmooth` = 平滑后的**舰首朝向**（fAngle，权威语义不变）⇒ 驱动阵位旋转 /
-            //     2D 精灵旋转 / 3D 舰首 ⇒ 转向时阵位不再瞬时旋转、单位不再"穿心"（R1 的"缩团"主因）。
-            //   常态下 moveAngle === fAngle（:4126-4127）⇒ 两平滑器收敛到同一值（等效单值，舰首必然
-            //   对齐位移方向，"横移"归零）；仅「撤退+接敌」拖刀分支二者分离（舰首朝敌 / 位移朝补给）——
-            //   该分离是此前"船尾给敌人"实报的修复，硬点 3 要求保留 ⇒ 单值方案无法同时满足，故用双平滑器。
-            //   时间基准：与位移同源（位移 = speed * dt 每帧）⇒ 步长 = HEADING_TURN_RATE * dt。
-            // [R10-B1-BEGIN]
-            // [v69] 舰种运动学剖面声明已上移到 `advanceManeuver` 之前（[FIX-⑥] 需要）。
-            // [v69] 满转率改由**舰种**决定 + **高速舵效衰减**（旧实现角速率与速度完全无关）。
-            //   战列 omegaMax=0.00367 ⇒ 180° 需 14.3s（旧 HEADING_TURN_RATE=π/240 ⇒ 4.0s，快 3.6 倍），
-            //   且满速时再降 45% ⇒ ~25.9s ⇒ 「掉头是一次战术决策」而非随手操作。
-            //   ⚠ 与 fleetBaseSpeed 共用同一 kinProfile，避免两次聚合。
-            const kinSpeedNow = Math.hypot(fleet.vx || 0, fleet.vy || 0);
-            /* [v108] **队形半径限速**：整队转身的角速度必须受"外层阵位不许飞太快"约束。
-               外层槽位绕中心公转速度 = ω × r_outer；单舰保持队位的带宽有限，
-               超过它就必然滞后 —— 用户实报的"尾巴像一根绳子在飘"就是这个滞后。
-               `_probe_snake.cjs` 反解（accel=0.28 时形变 ≤5%）：ω × r ≤ **4.4 px/帧**。
-               ⇒ 半跨 735px 时上限 0.006 rad/帧（20.6°/s）；战列本体 0.00367 不受影响，
-                 驱逐 0.0236 会被压到 0.006 —— 这正是"大编队不可能像驱逐舰一样甩尾"。
-               ⚠ 转得慢是**特性**：配合 `FORMATIONS[x].turnMul` 与 `flankVulnMul`，
-                 慢转向的代价在"被绕后"时兑现（阵型特性表见 config/formations.ts）。 */
-            const FORM_SLOT_SWEEP_MAX = 4.4;   // px/帧（由 _probe_snake.cjs 反解，勿凭感觉改）
-            const _omegaBase = effectiveOmegaMax(
-                { vMax: kinProfile.vMax, omegaMax: kinProfile.omegaMax } as any, kinSpeedNow,
-            );
-            let _omegaCap = Infinity;
-            {
-                const _fo = (fleet as any)._formOffsets as any[] | undefined;
-                const _fsp = Number((fleet as any)._formSpacing) || 0;
-                let _rOuter = 0;
-                if (_fo && _fo.length > 0 && _fsp > 0) {
-                    let _he = 0;
-                    for (const c of _fo) _he = Math.max(_he, Math.abs(c[0]), Math.abs(c[1]));
-                    _rOuter = _he * _fsp;
-                }
-                if (_rOuter > 1) {
-                    const _turnMul = FORMATIONS[(fleet.formation || 'wedge') as FormationType]?.turnMul ?? 1;
-                    _omegaCap = (FORM_SLOT_SWEEP_MAX * _turnMul) / _rOuter;
-                }
-            }
-            const kinOmegaNow = Math.min(_omegaBase, _omegaCap);
-            const headingStep = kinOmegaNow * dt;   // 满转率（rad/帧，舰种 + 速度自适应）
-            // 角加速度同样按舰种缩放：重舰建立满转率更慢。
-            //   τ_turn = omegaMax / alphaMax：战列 0.00367/0.00012 = 30.6 帧(0.51s)，
-            //   驱逐 0.02364/0.00090 = 26.3 帧，比例接近但绝对值不同。
-            //   ⚠ 与 accel 同理取 min(kinProfile.alphaMax, TURN_RATE_ACCEL)：
-            //   应急路径（uturn 快档）不得比旧值更慢，否则掉头协议失效。
-            const rateAccel = Math.min(kinProfile.alphaMax, TURN_RATE_ACCEL) * dt;
-            // [v30] **姿态控制转向**：太空战舰的转身 = 原地姿态调整（RCS），**不是飞机式弧线**。
-            //   ⇒ 取消 v29 的"位移航向平滑器 `fleet.heading`"（它必然让舰队中心走弧线 ⇒ 圆阵像"风暴"、
-            //     掉头像"沿弧线切换"）；位移方向改回**直接取目标方向**（`moveAngle`）；
-            //     转向的"重量"改由**推力对齐衰减**承担（见下方 `thrustFactor`：掉头时速度降到 12%
-            //     ⇒ 舰队几乎停在原地缓慢转身，转完再加速）。
-            //   `fleet.facingSmooth` 保留（驱动阵位旋转 / 2D 精灵 / 3D 舰首），仍是"缓慢转身"的载体。
             if (typeof fleet.facingSmooth !== 'number') { fleet.facingSmooth = fAngle; fleet.facingRate = 0; }
             if (typeof fleet.facingRate !== 'number') fleet.facingRate = 0;
-            // [v29b] 角速度带**惯量**（"压舵 / 收舵"）+ **临界制动律**（防欠阻尼振荡）。
-            //   ⚠ 首版（v29）用「比例控制 + 角加速度限制」 = **欠阻尼二阶系统**：接近目标时速率
-            //     降不下来 ⇒ 过冲 −13.5° / 角速度符号翻转 7 次 ⇒ 阵位按 facingSmooth 旋转 ⇒
-            //     两侧单位交替来回，即用户实报的「两条肩膀在抖动 / 波浪舞」。
-            //   现改为：
-            //     ① 目标速率 ≤ **制动上限** `sqrt(2·a·|d|)·BRAKE_SAFETY` —— 运动学上"恰好能停住"
-            //        的速率 ⇒ 不过冲（取代比例项）；
-            //     ② `|d| ≤ 满转率` 时**吸附**到目标并清零速率 —— 杜绝目标附近的极限环
-            //        （旧 rateLimitAngle 天然含此步，首版把它弄丢了）。
-            //   仿真（`_v29_osc_diag.cjs`）：过冲 0.000° / 翻转 0 次 / 稳态残差 0，且保留惯量。
-            {
-                // （v30）原 `dH` / `fleet.heading` 平滑块已**移除**：位移方向不再平滑
-                //   （平滑位移航向 = 舰队中心走弧线，是"圆阵风暴 / 掉头沿弧线切换"的直接来源）。
-
-                // [v41b] **掉头协议**（原地转身）—— 修「整个阵型绕一个小原点画圈」：
-                //   卡点 = 位移方向消费 facingSmooth，而 facingSmooth 以 0.75°/帧 慢转 ⇒
-                //   中心航迹是 R=v/ω≈23px 的小圆（v41 的吸附判据用 moveDir（速度方向），
-                //   弧线转弯时它与 formFacing 一起慢转、差恒 ≈0 ⇒ 结构性永不触发）。
-                //   判据必须用**目标航向差 dGoal = |wrap(fAngle − facingSmooth)|**（不是 moveDir）。
-                //   协议：差 > ENTER ⇒ 快档转身 + formFacing 同步 + 推力压死（原地转）。
-                // [v47 wheel-and-reform] 掉头协议**触发器**（滞回进/出）。
-                //   ⚠ v41b 的「进入帧把 formFacing 吸附到新航向」已**删除** —— 那是"画圆"的真凶：
-                //   进入协议的一帧全体格位目标按新朝向**瞬移**，每舰 uDist 跳到数百 px 冲向跳变点，
-                //   同时 thrustDir=facingSmooth 还在从旧朝向慢转 ⇒ 合成「整阵绕一个小原点旋转漂移」（用户实报）。
-                //   也删除 line/circle/square 豁免（双标：被豁免的阵型继续走弧线画圆）。
-                //   阵面重排改由下方 formFacing 三态管理器统一执行：协议期冻结、**退出帧一步阶跃**、
-                //   每舰限速直线落位 = "掉头 → 列队重组成新阵型"。
-                // `_uturn` 由上方 combatControl 的 turn 阶段写入。不可在这里按单帧
-                // 航向差重新判定，否则脱离接触中的舰队会绕过接战锁而重新获得掉头许可。
-                const dF = Math.atan2(Math.sin(fAngle - fleet.facingSmooth), Math.cos(fAngle - fleet.facingSmooth));
-                if ((fleet as any)._uturn === true) {
-                    // [v72] 协议期：formFacing **冻结**（原为"同步旋转"）。
-                    //   v71 取证（C 组）：formFacing 同步 ⇒ 首舰目标在 60 帧内**绕中心划整圈**
-                    //   ⇒ 用户实报「固定方向不动、然后快速画圈移动」「诡异的移动」——
-                    //   注释里原写的「整阵绕锚点刚性转」正是这个症状的**实现**，不是解法。
-                    //   物理正解：原地转向时**阵列不动**（真空无外力，舰队质心不能公转），
-                    //   只有各舰在原地转舰首。阵面朝向要等转向结束（reform 相）再一次性对齐。
-                    // 协议期：快转舰首、阵面冻结、槽位不动 ⇒ 视觉上是「整队原地转舰首」
-                    // [v42b] 交战中的转向纪律（恢复 v40 语义，但作用于**舰体速率**而非格位）：
-                    //   denied(交战中大角度) ⇒ rateMul 0.06~0.16 ⇒ 不狂转（用户：「还在对战就不能转向」）。
-                    //   ⚠ v42 曾把本消费整段删掉 ⇒ 交战中也全速转身 = 用户实报「摇头晃脑/神经病」。
-                    const _td = turnDiscipline({
-                        // [v46-D] 「交战」改用**真实接敌距离**（与 4844 的 `minFleetDist < 250` 同一口径），
-                        //   不再用 `state === 'engaging'`——该状态在 900px 外就已置位 ⇒ 整段接近航路
-                        //   （900→250px）都被判成"交战中禁止转向"，转向被压成 0.61°/帧 的蠕动。
-                        engaged: minFleetDist < 250,
-                        disengaging: fleet.state === 'retreating' || (fleet as any)._mPhase === 2,
-                        angleToTurn: Math.abs(dF),
-                        aggression: ((this.factionMap.get(fleet.factionId) as any)?._aggression) ?? 0.5,
-                    });
-                    (fleet as any)._turnDisc = _td;
-                    // [FIX-⑤] **denied 不再把转速按死为 0**。
-                    //   病灶：turn 相的退出条件是 headingError ≤ π/24（7.5°），而 denied 把
-                    //   `facingRate` 硬置 0 ⇒ 航向一帧都不变 ⇒ 结构性永不收敛 ⇒ 只能等 35s
-                    //   超时 → reform → cruise → headingError 仍 >30° → 1 帧后又进 brake
-                    //   ⇒ 「5s + 35s」死循环，期间 motion='hold'（用户实报"舰队不动")。
-                    //   现在：denied 也走**同一套角速度积分**，只是速率被 `_td.rateMul`（0.06~0.16）
-                    //   压到极低 —— 与 turnDiscipline 自述「denied 时仍给一个小修正角，不是死 0」
-                    //   的原意一致；航向缓慢收敛 ⇒ 相位能自行退出，不依赖超时。
-                    {
-                        // [v69] 掉头快档也必须走**舰种**角速率，不能用旧 HEADING_TURN_RATE。
-                        //   ⚠ 这是「移动还是不行」的直接原因：快档乘 RATE_MUL=6 ⇒
-                        //   旧实现战列 180° 掉头仅 0.67s（270°/s，物理不可能），
-                        //   且该分支**绕过**正常档的角速度惯量与制动律 ⇒ 前面的参数改动全部被架空。
-                        //   现在：舰种 omegaMax（含高速舵效衰减）× RATE_MUL × 战术 rateMul
-                        //   ⇒ 战列 free 档 180° ≈ 14.3/6 = 2.4s，仍是"应急快转"但不再是瞬时扭头。
-                        // [v70] 原地转向**必须走角速度积分**（用户实报「转 40° 突然一下转过去」）。
-                        //   旧实现是**纯位置积分**：facingSmooth += sign(dF)·uStep
-                        //   ⇒ 转 40° 与转 180° 都是「匀速甩过去」，小角度看起来就是瞬间完成，
-                        //   且完全绕过角速度惯量与制动律（v65 #18 修过的过冲问题在此复现）。
-                        //   现在：角加速度 → 角速度 → 角度，临界制动律保证不过冲，
-                        //   小角度自然缓慢、大角度才需要完整转向时间。
-                        //   RATE_MUL 保留为**战术倍率**（应急快转仍可用），但不再是"绕过物理的旁路"。
-                        const uRateCap = kinOmegaNow * FACING_TURN.RATE_MUL * _td.rateMul;
-                        const uAccel = Math.min(kinProfile.alphaMax, TURN_RATE_ACCEL) * dt;
-                        // 临界制动包络：允许的最大角速度（保证能在剩余角差内停下）
-                        const uBrake = Math.sqrt(2 * uAccel * BRAKE_SAFETY * Math.abs(dF));
-                        const uWant = Math.sign(dF) * Math.min(uRateCap, uBrake);
-                        if (Math.abs(dF) <= 1e-4) {
-                            fleet.facingSmooth = fAngle; fleet.facingRate = 0;
-                        } else {
-                            fleet.facingRate += Math.max(-uAccel, Math.min(uAccel, uWant - fleet.facingRate));
-                            // 硬钳在包络内（跨相位交接护栏，同 v65 #18）
-                            if (Math.abs(fleet.facingRate) > uBrake) {
-                                fleet.facingRate = Math.sign(fleet.facingRate) * uBrake;
-                            }
-                            fleet.facingSmooth += fleet.facingRate;
-                        }
-                    }
-                    // [v47] 协议期只快转舰体（facingSmooth）；格位冻结（formFacing 管理器），退出帧一步重排
-                } else if (Math.abs(dF) <= headingStep) {
-                    fleet.facingSmooth = fAngle; fleet.facingRate = 0;
-                } else {
-                    const brakeF = Math.sqrt(2 * rateAccel * BRAKE_SAFETY * Math.abs(dF));
-                    const wantF = Math.sign(dF) * Math.min(headingStep, brakeF);
-                    fleet.facingRate += Math.max(-rateAccel, Math.min(rateAccel, wantF - fleet.facingRate));
-                    // [v65] 跨相位速率交接护栏：uturn 快档每帧写 facingRate = ±uStep（RATE_MUL×rateMul×满转率，
-                    //   free 档 6×），而 turn→reform 门槛 TURN_THRESHOLD/4 比 uturn snap 窗（uStep）宽 ⇒
-                    //   snap 清零永远来不及触发，交接恒把 uStep 灌进正常块 ⇒ 制动律「不过冲」前提
-                    //   （|facingRate| ≤ brakeF）被破坏：实测单次 90° 改向过冲 179.9°、舰首自旋 810°、
-                    //   formFacing（托盘）翻 4 次（`_diag_trayturn.cjs` 29/29）。钳回制动包络即恢复不变量；
-                    //   常态动力学里有界步进更新自身保证 |facingRate| ≤ min(headingStep, brakeF) ⇒ 恒不触发、
-                    //   零行为变更（D 场景与钳前轨迹逐帧一致实证）。
-                    if (Math.abs(fleet.facingRate) > brakeF) {
-                        fleet.facingRate = Math.sign(fleet.facingRate) * brakeF;
-                    }
-                    fleet.facingSmooth += fleet.facingRate;
-                }
+            if (typeof (fleet as any)._driveSpeed !== 'number') {
+                (fleet as any)._driveSpeed = Math.hypot(Number(fleet.vx) || 0, Number(fleet.vy) || 0) / Math.max(1e-6, dt);
             }
-            // [R10-B1-END]
-             
+            if (typeof (fleet as any)._driveOmega !== 'number' || !Number.isFinite((fleet as any)._driveOmega)) {
+                (fleet as any)._driveOmega = 0;
+            }
+            const _driveIn = {
+                x: fleet.x, y: fleet.y, heading: fleet.facingSmooth,
+                speed: (fleet as any)._driveSpeed, omega: (fleet as any)._driveOmega,
+                vx: (fleet as any)._driveVx, vy: (fleet as any)._driveVy,
+            };
+
+            // —— 舰队间排斥（友军 80px 防挤压 / 敌军 200px 防贴脸）—— 仅作轻微漂移扰动 ——
             let repulseX = 0; let repulseY = 0;
             this.globalFleets.forEach(otherFleet => {
                 if (fleet.id !== otherFleet.id) {
                     const oFac = this.factionMap.get(otherFleet.factionId);
                     const fDist = Phaser.Math.Distance.Between(fleet.x, fleet.y, otherFleet.x, otherFleet.y);
                     if (oFac && oFac.team === myFac.team) {
-                        // 友军间排斥（原 80px 阵型防挤压，保留）
                         if (fDist > 0 && fDist < 80) {
                             const repulseAngle = Math.atan2(fleet.y - otherFleet.y, fleet.x - otherFleet.x);
                             const force = (80 - fDist) * 0.02;
                             repulseX += Math.cos(repulseAngle) * force; repulseY += Math.sin(repulseAngle) * force;
                         }
                     } else if (oFac && fDist > 0 && fDist < 200) {
-                        // v6.8 敌我安全距离排斥：舰队≠撞击艇，200px 内互相排斥
-                        // （力随距离衰减），杜绝"贴脸接舷"。排斥力略低于追击速度，
-                        // 包围合围仍可实现，但不可能叠到同一坐标上。
                         const repulseAngle = Math.atan2(fleet.y - otherFleet.y, fleet.x - otherFleet.x);
                         const force = (200 - fDist) * 0.015;
                         repulseX += Math.cos(repulseAngle) * force; repulseY += Math.sin(repulseAngle) * force;
@@ -9002,428 +8848,188 @@ export class BattleScene extends Phaser.Scene {
                 }
             });
 
-            // v29：补给从"二值开关(>30→1.0 / 否则 0.5)"改为**连续衰减**——补给是资源，越少越弱
-            //   （40% 以下开始衰减，归零时 0.55），不再是"过线就砍半"的断崖。
+            // —— 机动倍率（补给 / 士气 / 撤退 / 指挥点 / 崩溃 / 地形 / 拥堵；口径与旧管线一致）——
             const fleetSupplyFactor = supplyFactor(this.fleetSupplyPct(fleet));
-            // 士气衰减 → 机动下降（100→1.0，0→0.7）
             const flMoraleSpd = (fleet.morale === undefined ? 100 : fleet.morale);
             const moraleSpeedMult = 0.7 + 0.3 * (flMoraleSpd / 100);
             const isMeleeStance = isRetreating || fleet.stance === 'siege';
-            // 渐变减速：v6.8 阈值随理想交战距缩放（120px 是 2D 接舷口径——
-            //  战斗发生在数百 px 射程上，减速圈必须 ≥ 理想交战距的 60% 才合理）
             let congestionSlowdown = 1.0;
             const approachSlowR = Math.max(120, this.getIdealEngageDist(fleet) * 0.6);
             if (closestEnemyFleet && !isMeleeStance && minFleetDist < approachSlowR) {
                 congestionSlowdown = 0.3 + 0.7 * Math.min(1, Math.max(0, (minFleetDist - approachSlowR * 0.33) / (approachSlowR * 0.67)));
             }
-            // v29：撤退速度按**档位**给（disengage 1.3 / withdraw 2.0 / rout 3.0），并带"脱离时间"
-            //   过渡（从 1.0 平滑升到该档）——旧实现的固定 ×3.0 已降级为溃散（rout）专用。
             const retreatTierNow: RetreatTier = (fleet as any)._retreatTier ?? 'none';
             const retreatSpeedBonus = isRetreating
                 ? retreatSpeedMulRamped(retreatTierNow,
                     (this.time.now - ((fleet as any)._retreatEnteredAt ?? this.time.now)) / 1000)
                 : 1.0;
-            // ── 指挥点修正：速度倍率（speed_boost / 黄金狮子咆哮的移速+30%）──
             const cpSpeedMult = this.cpState ? getSpeedMultiplier(this.cpState, fleet.id, fleet.factionId) : 1.0;
-            // [v30] **推力对齐衰减**（取代 v29 的 `turnLoad`）：主引擎只能沿舰首方向推进 ⇒
-            //   舰首与目标方向的夹角越大，前进越慢（对齐度 = cos(夹角)）。
-            //   掉头时对齐度 ≈ −1 ⇒ 航速 = `THRUST_IDLE`(12%) ⇒ **舰队几乎停在原地缓慢转身**。
-            //   撤退时**不施加**：拖刀/撤离本就要求保持航速（且拖刀分支舰首朝敌、位移朝补给，天然"不对齐"）。
-            const thrustAlign = Math.max(0, Math.cos(moveAngle - (fleet.facingSmooth ?? moveAngle)));
-            // [v41b] 掉头协议期：推力压死 ⇒ 航迹弧半径 < 1px = **原地转身**（画圈的位移根源被掐断）
-                // [v42b] **交战时不压推力**：协议压推力是为「脱离/巡航掉头时原地转身」；
-                //   交战中若压死 ⇒ 全队突然静止 = 用户实报「先缩成一团」（战斗中的舰队不该停）。
-            const thrustFactor = (isRetreating || _backing)
-                ? 1
-                : ((fleet as any)._uturn === true && isEngaging !== true
-                    ? FACING_TURN.THRUST
-                    : THRUST_IDLE + (1 - THRUST_IDLE) * Math.sqrt(thrustAlign));
-            // [v33 P1-4.3] 阵型崩溃 → 机动乘区（旧案「机动 −50%」）。
-            //   与撤退速度乘区**叠乘**是期望行为：一支崩溃且正在撤离的舰队应当几乎挪不动。
             const collapseSpeedMul = collapseMuls((fleet as any)._formationCollapsed === true).speed;
-            const fleetBaseSpeed = ((kinProfile.vMax + (myFac.admiralStats?.mobility || 0) * 0.003) * fleetSupplyFactor * moraleSpeedMult) * retreatSpeedBonus * cpSpeedMult * thrustFactor * collapseSpeedMul;
-
-            // 【C3 修复】排斥力限幅：原敌我排斥力可达 ~3.0/帧，远超自身速度(0.05~0.3)，
-            // 会把舰队以数倍极速向后/侧向推开 → 倒车、横移、贴脸低频振荡。
-            // 限制为不超过自身速度的 60%，仅作"轻微防重叠"，不再主导运动方向。
+            // [战术运动 v2] 阵型速度特性首次进入战斗层：与战略层同一真源 FORMATIONS.speedMod
+            //   （纺锤 1.10 / 楔形 0.90 / 横阵 0.85 / 方阵 0.70 / 圆阵 0.60）。
+            //   撤退/溃逃时不计入（逃命时不再维持阵型速度约束；溃散另有 collapseSpeedMul）。
+            const _formSpeedMul = isRetreating
+                ? 1
+                : (FORMATIONS[(fleet.formation || 'wedge') as FormationType]?.speedMod ?? 1);
+            const _skillMods = this.skillModsOf(fleet);
+            const _isPlayerPrimary = this.getPlayerPrimaryFleet()?.id === fleet.id;
+            const _ultSpeedMul = (_isPlayerPrimary && isUltimateActive(this.playerTactical, this.time.now))
+                ? ((myFac.admiralId === 80) ? 1.85 : (myFac.admiralId === 98 ? 1.55 : (myFac.admiralId === 136 ? 0.0 : 1.25)))
+                : 1.0;
+            const fleetBaseSpeed = ((kinProfile.vMax + (myFac.admiralStats?.mobility || 0) * 0.003) * _skillMods.mobility * fleetSupplyFactor * moraleSpeedMult) * retreatSpeedBonus * cpSpeedMult * collapseSpeedMul * _formSpeedMul * _ultSpeedMul;
             const repulseMag = Math.hypot(repulseX, repulseY);
             const repulseCap = Math.max(0.05, fleetBaseSpeed * 0.6);
             if (repulseMag > repulseCap) {
                 repulseX = repulseX / repulseMag * repulseCap;
                 repulseY = repulseY / repulseMag * repulseCap;
             }
-
-            // ── P1 地形效果：当前所在格子的移动修正 ──
             const terrainSpeedMul = this.getTerrainSpeedMul(fleet.x, fleet.y);
 
-            // [v34b] **位移方向 = 推力方向 = 舰首朝向**（物理：主引擎只能沿舰首推进）。
-            //   病灶：原实现位移方向用 `moveAngle`（瞬时目标方向），而速度大小由 `thrustFactor`
-            //   （**舰首 vs 目标**的对齐度）决定 ⇒ **方向与大小不自洽**：
-            //     目标方向一变，舰队立刻朝新方向平移，舰首却还在慢慢转
-            //     ⇒ L2 实测 misalign 峰值 57.9°（"横着走"）、位移比舰首**早 78 帧**到位
-            //       （"舰队先快速移动，然后才看到船在慢慢转"，用户 2026-09-20 复报）。
-            //   改为沿舰首推进后：舰首未转过来 ⇒ 舰队沿**旧方向**继续走（有惯性、不横移、不停船）；
-            //   舰首渐转 ⇒ 推力方向渐转 ⇒ 速度矢量划出弧线 ⇒ 转弯 = **位移**而不是原地重排。
-            //
-            //   ⚠ 唯一保留例外：**拖刀**（撤退 + 接敌）—— 舰首朝敌、位移朝补给点，
-            //     这是刻意的分离（"船尾给敌人"实报的修复），不可回归。
-            //
-            //   ⚠ 原方案曾给**中心对称阵型（圆/方）**也保留 `moveAngle`（怕复活 v30 的"圆阵风暴"），
-            //     但 L2 实测（`_probe_turn.mjs`，同一场战斗内对照）证明这会造成**两套行为并存**：
-            //       wedge  ：misalign 12.2° / speedMinRatio 1.018 / 位移与转身帧差 −3（修好）
-            //       square ：misalign 62.0° / speedMinRatio 0.720 / 帧差 +80（**旧病仍在**）
-            //     同一编队里一半舰队利落转弯、另一半横着走，比单一缺陷更难读 ⇒ **统一为沿舰首推进**。
-            //     "风暴"担忧的根因是半径过小（v=0.30 时 R=23px）；现 v=0.90 ⇒ R≈69px（≈2.8 倍舰长），
-            //     且不再掉速刹车，圆阵是"划弧前进"而不是"原地打漩涡"。
-            const thrustDir = ((isRetreating && isEngaging) || _backing) ? moveAngle : (fleet.facingSmooth ?? moveAngle);
-
-            // 计算本帧原始速度向量
-            let rawVX = 0, rawVY = 0;
-            if (fleet.state === 'assembling' && distToTarget < 15) {
-                rawVX = repulseX * dt; rawVY = repulseY * dt;
-            } else if (distToTarget < 5) {
-                rawVX = repulseX * dt; rawVY = repulseY * dt;
-            } else if (_backing) {
-                // [v47 BACKING-EXIT] 朝敌倒退脱离：位移沿脱离点方向（舰首保持朝敌），
-                //   速度 = 常规机动的 55% ⇒「缓缓后退」；敌持续贴上来（phase 留在 2）就持续倒退。
-                const backSpeed = fleetBaseSpeed * 0.55;
-                rawVX = (Math.cos(thrustDir) * backSpeed * terrainSpeedMul + repulseX) * dt;
-                rawVY = (Math.sin(thrustDir) * backSpeed * terrainSpeedMul + repulseY) * dt;
-            } else if (isEngaging && fleet.state !== 'flaring' && distToTarget < 120 && !isRetreating) {
-                const engageSpeed = 0.05 * retreatSpeedBonus;
-                rawVX = (Math.cos(thrustDir) * engageSpeed + repulseX) * dt * congestionSlowdown;
-                rawVY = (Math.sin(thrustDir) * engageSpeed + repulseY) * dt * congestionSlowdown;
-            } else if (fleet.stance !== 'defend') {
-                rawVX = (Math.cos(thrustDir) * fleetBaseSpeed * terrainSpeedMul + repulseX) * dt * congestionSlowdown;
-                rawVY = (Math.sin(thrustDir) * fleetBaseSpeed * terrainSpeedMul + repulseY) * dt * congestionSlowdown;
-            }
-
-            // [FIX-③] `hold` 只在**没有更高优先级指令**时生效。
-            //   病灶：`hold` 是 brake/turn/reform 三相的 maneuverOrder（最长 ~50s），而这段清零
-            //   写在目标解算**之后** ⇒ 这三个相位期间：玩家直接指令、任务牵引、撤退、看门狗 override
-            //   全部被静默吞掉（用户实报"下达军议命令也无动作"）。
-            //   现在：direct_order（玩家直接指令）与撤退/脱离不受 hold 约束；其余情形保持原语义
-            //   （brake/turn/reform 仍会停船）。
-            const _holdOverriddenByAuthority = authDecision.layer === 'direct_order'
-                || isRetreating || fleet.stance === 'fallback';
-            if (controlOrder.motion === 'hold' && !_holdOverriddenByAuthority) {
-                rawVX = 0;
-                rawVY = 0;
-            }
-
-            // 【待改1】惯性/限速模型：不再直接位移，而是让当前速度平滑逼近"期望位移"，
-            // 吸收补给/撤退/地形倍率的逐帧硬切（否则目标一变速度瞬变 → 发飘/瞬移感）。
-            const desiredVX = rawVX, desiredVY = rawVY;   // 本帧期望位移（已含 dt 与各倍率）
-            if (typeof fleet.vx !== 'number') { fleet.vx = 0; fleet.vy = 0; }
-            // [v73] **推力硬上限**积分（取代指数趋近）。
-            //
-            //   指数趋近的问题：v += (vd−v)·a·dt 是**一阶低通**，永远达不到 vd，
-            //     且改向时速度按指数衰减 ⇒ 「飘」。太空是真空：不给推力就匀速直行，
-            //     改变速度必须花时间 ⇒ 硬上限 |Δv| ≤ a·level·dt 才是"战舰有质量"。
-            //
-            //   物理量级（与 fleetRigid 台架同源）：
-            //     · 起步：0→95% 需 0.95/accel 帧（战列 accel=0.006 ⇒ 8.3s）
-            //     · 停船：距离 = v²/(2a)（战列 v=0.22 ⇒ 4.03px）
-            //     · 改向：垂直分量被 a·dt 逐帧吃掉 ⇒ 有惯性、不发飘
-            //
-            //   ⚠ 取 min(kinProfile.accel, FLEET_ACCEL)：应急（溃散 3× 加速）不得慢于旧值，
-            //     否则撤退/溃散会被新参数拖成龟速（v33 溃散档依赖速度倍率生效）。
-            const kinAccel = Math.min(kinProfile.accel, FLEET_ACCEL);
-            // ── [v85] **到达制动律（Arrive）** ────────────────────────────────
-            //   用户实报「移动时出现诡异的振荡、摆动，没有接敌时倒着飞、各种乱晃」。
-            //   根因（仿真复现）：v73 改成**推力硬上限**后**没有配套制动律** ——
-            //     舰队以满速(0.22)冲向目标，停船距离 = v²/(2a) = 0.22²/(2×0.00042)
-            //     ≈ **57.6px** ⇒ 冲过目标 57px 才开始反向 ⇒ 目标跑到身后 ⇒
-            //     掉头 ⇒ 又冲过 ⇒ **极限环振荡**（"倒着飞 + 乱晃"）。
-            //   ⚠ 这是 v73 的**遗漏**：推力有限性做了，但"该在何时减速"没做。
-            //   修复：剩余距离内**必须能停住** ⇒ 限制期望速率为 √(2·a·d)。
-            //     远距离 ⇒ 上限大（不干预）；临近 ⇒ 平滑降速 ⇒ 不冲过。
-            // ⚠ [v91] **仅在"确实在接近目标"时施加制动**（`distToTarget > 2`）。
-            //   用户实报「我方舰队都不动，下达军议命令也无动作」+ 仿真复现：
-            //     本工程多处把 `fleetTargetX/Y` 设为 `fleet.x/y`（"目标即自身"，
-            //     如驻守/停留/待命分支）⇒ `distToTarget = 0` ⇒ `_vAllow = √(2a·0) = 0`
-            //     ⇒ 期望速度被**无条件缩放为 0** ⇒ 舰队完全冻结（命令也无法推动它，
-            //     因为命令改变的是"目标"，而速度在同帧就被压没了）。
-            //   正解：制动律的职责是"防超速"，不是"决定要不要动" ——
-            //     已到点（d≈0）时应当**不干预**，由外部逻辑（期望速度本身）决定停或走。
-            let _tgtVX = rawVX, _tgtVY = rawVY;
-            if (distToTarget > 2) {
-                const _vAllow = Math.sqrt(2 * kinAccel * Math.max(0, distToTarget));
-                const _tm = Math.hypot(_tgtVX, _tgtVY);
-                if (_tm > _vAllow && _tm > 1e-9) {
-                    const _k = _vAllow / _tm;
-                    _tgtVX *= _k; _tgtVY *= _k;
-                }
-            }
-            // [v73] **加速度随推力档缩放**：level = 期望速率 / 巡航速率。
-            //   ⚠ 必须缩放，否则溃散档（期望速率 3× vMax）会用同一 accel
-            //     ⇒ 达到溃散速度要 3× 时间（战列 25s）⇒ 撤退变龟速。
-            //   缩放后"相对加速时间"恒定：任何倍率下都是 8.3s 达到该档的 95%。
-            //   ⚠ level 无上限钳制：溃散/撤退倍率本就 >1，钳住会让高倍率失效。
-            const _desiredMag = Math.hypot(_tgtVX, _tgtVY);
-            const _level = kinProfile.vMax > 0 ? _desiredMag / kinProfile.vMax : 1;
-            // [v85] `max(1, level)`：**刹车能力不得随档位缩水**。
-            //   旧式 `level`（<1 时）会让减速变得极慢 —— 与上面的制动律双重保障。
-            const dvCap = kinAccel * Math.max(1, _level) * dt;  // 本帧允许的速度变化量
-            let dvx = _tgtVX - fleet.vx;
-            let dvy = _tgtVY - fleet.vy;
-            const dvMag = Math.hypot(dvx, dvy);
-            if (dvMag > dvCap && dvMag > 1e-9) {
-                dvx = (dvx / dvMag) * dvCap;                   // 只走允许的量，余量下帧继续
-                dvy = (dvy / dvMag) * dvCap;
-            }
-            fleet.vx += dvx;
-            fleet.vy += dvy;
-            fleet.x += fleet.vx;
-            fleet.y += fleet.vy;
-
-            // ── [v73] **紧凑转**（compact turn）────────────────────────────
-            //   物理约束：ω ≤ vMax/halfWidth（fleetRigid.omegaCapFor）。
-            //   大编队 halfWidth 大 ⇒ ω 上限小 ⇒ 180° 掉头 60~95s ⇒ **不可玩**。
-            //   解法（对应真实海军"纵队转弯"）：转向期间把阵型**横向收拢**到 45%，
-            //   halfWidth 减半 ⇒ ω 上限翻倍 ⇒ 掉头时间减半；转完再展开。
-            //   ⚠ 这是"改变编队几何"而非"让船画弧"—— 外翼舰只是离中心更近，
-            //     不需要超出推力的横向速度 ⇒ 不会散架。
-            {
-                const _ct = (fleet as any)._compactTurn as number | undefined;
-                // ── [v99] **`_uturn` 必须与真实相位同时成立** ──────────────────────
-                //   用户实报的关键线索："右键让它移动，阵型就对了；不干预就一直错，
-                //   而且正确的阵型还会被重新盖回去"。
-                //   右键（`commitDirectOrder`）做的其中一件事就是**清掉 `_uturn` /
-                //   `_compactTurn`** ⇒ 阵型立刻展开 ⇒ 说明错的就是"收拢态没退出"。
-                //   `_uturn` 由 `combatControl` 的 turn 相位写入，但相位结束后若残留 true，
-                //   压缩就会一直挂着（横向只剩 55%），楔形被压成一条窄带；
-                //   再次进入转向相位时又被重新压上 ⇒ "对了又被盖回去"。
-                //   ⇒ 收拢必须要求 `control.phase === 'turn'` 成立，不再单独信任 `_uturn`。
-                const isUturn = (fleet as any)._uturn === true && control.phase === 'turn';
-                const wantCompact = isUturn || control.phase === 'turn';
-                const target = wantCompact ? 1 : 0;
-                // [v99] 压缩量按机动类型分档：180° 掉头 45%，普通转向 12%。
-                //   两者共用 `_compactTurn` 这条"收拢强度"曲线，只是系数不同。
-                (fleet as any)._compactKeep = wantCompact
-                    ? (isUturn ? COMPACT_TURN_LATERAL_KEEP : COMPACT_TURN_LATERAL_KEEP_TURN)
-                    : 0;
-                // 收拢/展开速率：1.2s 完成（够快不至于拖慢转向，够慢不至突兀）
-                const step = 0.85 * dt;
-                const next = Math.max(0, Math.min(1, (_ct ?? 0) + (target > (_ct ?? 0) ? step : -step)));
-                (fleet as any)._compactTurn = next;
-            }
-
-            // [v47 wheel-and-reform] 阵面朝向（formFacing）唯一真源 —— "原地转向 → 列队重排"的实现体：
-            //   · 未初始化 → 建（= 部署朝向）；
-            //   · wheel 协议期（_uturn）→ **冻结**（舰体原地快转，格位不平移 ⇒ 无公转）；
-            //   · 协议**退出帧** → 一步阶跃到新舰首朝向 ⇒ 全体格位目标此刻才重排；
-            //   · 其余任何时刻（巡航/交战/微调）→ 冻结。
-            //   v42 的"永久冻结"被替换：那会让多次掉头后阵面与航向永久性斜错位（阵型歪的）。
-            //   v31-D 的"低通跟随机首"被替换：格位绕中心连续旋转 = 单位公转 = 画圆（几何恒等式，
-            //   四代方案 v34/v41b/v41c/v41e 全部败在这里）。现在阵面**只经 wheel 改变**，画圆不可构造。
-            {
-                const ff0 = (fleet as any).formFacing;
-                if (typeof ff0 !== 'number') {
-                    (fleet as any).formFacing = fleet.facingSmooth ?? fleet.facingAngle ?? 0;
-                } else if (control.phase === 'reform' || (fleet as any)._uturn !== true) {
-                    // [v73] **所有非协议期**都同步（原仅 reform 相）。
-                    //   cruise 时若阵面冻结，转向一开始阵面滞后 ⇒ 槽位目标相对舰船公转
-                    //   ⇒ "阵型指向与移动方向不一致"（图1 症状）回归。
-                    //   reform 与 cruise 走同一条同步路径 ⇒ 阵型朝向恒等于舰队朝向。
-                    // [v71] **格位身份反转只对「真正的掉头」生效**（v70 的缺陷已修）。
-                    //
-                    //   v70 症状：45° 转向也出现前后阵型大幅变动。根因 = 门限缺失：
-                    //   只要进入 turn→reform 就翻转 slot，而 45° 也满足 turn 相条件
-                    //   （combatControl.TURN_THRESHOLD=30°，45° > 30°）。
-                    //   ⇒ 小角度转向被当成掉头 ⇒ 槽位镜像 ⇒ 前后颠倒。
-                    //
-                    //   物理判据：掉头 = 舰首旋转**超过 90°**（首尾调换）。
-                    //   45° 转向的首尾次序**不变**，不该翻转槽位。
-                    //   ⚠ 90° 是硬 90°：低于它原队形的首尾关系仍成立（船仍在原位置侧），
-                    //   高于它则新舰首朝向与原阵型长轴夹角 >90°，同序号槽位落到对侧。
-                    if ((fleet as any)._uturnJustEnded) {
-                        // [FIX-①] 比较"本次机动转了多少度"：起点 = 本轮 brake 入口记录的舰首朝向
-                        //   （见 `_startedWheel` 处），终点 = 当前舰首。旧实现在此处读
-                        //   `_reformFromFacing` 而在同帧更晚才写它 ⇒ 首次恒 0（不镜像）/ 之后滞后一轮。
-                        const _fromFacing = (fleet as any)._reformFromFacing;
-                        const flipMag = typeof _fromFacing === 'number'
-                            ? headingDistance(_fromFacing, fleet.facingSmooth ?? ff0)
-                            : 0;
-                        if (flipMag >= SLOT_FLIP_MIN_RAD) {
-                            (fleet as any)._slotFlip = !(fleet as any)._slotFlip;
-                        }
-                    }
-                    // [v71] 阵面**限速连续旋转**（v70 的「一步到位」是错的，已回滚）。
-                    //
-                    //   v70 症状：45° 转向也出现大范围阵型变动 + 舰队挤成一团 +
-                    //     内层舰船「瞬间换个方向」。根因 = 瞬时跳变：
-                    //     formFacing 一帧内跳 45° ⇒ **所有槽位目标同帧绕中心跳变** ⇒
-                    //     舰船追不上目标 ⇒ 挤压；且跳变期间 visHeading 的
-                    //     运动方向参考系突变 ⇒ 舰首朝向判定错乱（「瞬间换方向」）。
-                    //
-                    //   为什么限速旋转才对：槽位目标是「舰队中心 + 旋转后的格位偏移」。
-                    //   阵面平滑旋转 ⇒ 格位目标平滑公转 ⇒ 舰船能连续追近，
-                    //   每帧位移很小，不会挤压、不会跳变。
-                    //   之前 v42 用 FORM_FACING_RATE=90°/s 显得快，是因为它**固定**，
-                    //   与实际舰首角速度无关 ⇒ 大角度时跟不上、小角度时又太快。
-                    //
-                    //   新口径：**与舰首角速度同源**（同一 kinOmegaNow，dt 同倍），
-                    //   阵面与舰首同步旋转 ⇒ 格位目标相对舰船「近似静止」，
-                    //   舰船几乎不需要横向追赶 ⇒ 无论 45° 还是 180° 都不挤压。
-                    // [FIX-①] 原实现在此处把 `_reformFromFacing` 覆盖为 `ff0`（= 冻结的阵面朝向），
-                    //   与上方读取同帧且**读在前、写在后** ⇒ 永远比较到"上一轮"的值（首轮为 undefined）。
-                    //   起点记录已移到 `_uturnJustEnded` 判定处（进 turn 相时），此处不得再写。
-                    // [v72] 阵面速率 = **纯舰首角速率**（v71 的 max() 是无效改动）。
-                    //   v71 取证复盘：`max(FORM_FACING_RATE*dt, kinOmegaNow*dt)` 中
-                    //   FORM_FACING_RATE=90°/s 比战列 kinOmegaNow(12.6°/s) **大 7 倍**
-                    //   ⇒ max 恒取前者 ⇒ 「与舰首同源」等于没写，阵面仍以 90°/s
-                    //   旋转 180° 需 2s，这 2s 槽位绕中心公转
-                    //   ⇒ 用户实报「固定方向不动、然后快速画圈移动」。
-                    //
-                    //   正确口径：阵面与舰首**同速旋转**，两者相对角差恒为 0
-                    //   ⇒ 槽位目标相对舰船近似静止 ⇒ 无论 45° 还是 180° 都不公转、不画圈。
-                    //   ⚠ 必须**不加** max 兜底：一旦兜底值 > 舰首角速率，公转立刻回来。
-                    // [v73] 阵面与舰首**严格同步**（同一角速率积分，差恒为 0）。
-                    //   这是刚体模型的直接结果：阵面 = 舰队朝向，一体的。
-                    //   ⚠ 绝对不要加任何兜底速率：一旦兜底值 > 舰首角速率，
-                    //     阵面就会"超前"于舰首 ⇒ 槽位目标相对舰船公转 ⇒ 画圈/挤压回归。
-                    (fleet as any).formFacing = advanceFormationFacing(
-                        ff0, fleet.facingSmooth ?? ff0, kinOmegaNow * dt,
-                    );
-                }
-            }
-
-            // [v33 P0-1] 阵型互克：改为 formations.formationCounterMul（单一真源）。
-            //   原实现是本文件内的**第二张** beats 表（楔→纺→圆→方→横），与
-            //   config/formations.ts（楔→横→纺→圆→方）关系相反 ⇒ 战略层与战术层结论不一致。
-            //   收口后：克制方 ×FORMATION_COUNTER_BONUS(1.30)、被克方 ×FORMATION_COUNTERED_PENALTY(0.70)。
-            //   ⚠ 值取 0.70（= 原内联值）而非该常量原来的 0.90 —— 那是从未被消费的死代码，
-            //     这样收口只改"关系"不改"幅度"，把行为变更面压到最小。
-            // [FIX-⑩] 乘区**挪到开火结算处**按 `fireTargetFleet` 现算（原在此处按 `closestEnemyFleet`
-            //   预算一次）：return_fire 打攻击者时，`fireTargetFleet`（攻击者）与 `closestEnemyFleet`
-            //   （最近敌）可能不是同一支舰队 ⇒ 互克/拦截乘区会算到错误对象上。
-            //   见 :8660 附近的 `_dmgMul` / `interceptMul`。
-
-            // [阵型] 格位枚举（单一真源 config/formationLayout.ts）。
-            // 原实现是「每阵型 8 个硬编码坐标 + 按循环下标取值」：下标 ≥ 8 时全部塌到
-            // [0,0]（一堆单位叠在旗舰上），square/line 分支还会把单位送出地图。
-            // 现在按开局实体数 n 枚举，长度恰为 n。n 与阵型在战斗中都可能变（AI 换阵），
-            // 故按 (formation, n) 缓存——每帧重算是 O(n) 且会持续分配数组。
-            // ── [v99] **格位数必须 ≥ 参战舰数**，否则多出来的舰只能叠在别人的格子上 ──────
-            //   实测（用户截图里调试面板）：`n=118  mesh=118  offs=89  slot<=88`
-            //   ⇒ 118 艘挤在 89 个格位里 ⇒ 29 艘与友舰**完全重合**。
-            //   重合的模型会 z-fighting：镜头一动就"某一格忽然冒出模型又消失"
-            //   （用户实报："拉近镜头的一个瞬间，那些空位置有模型出现，然后就没了"）。
-            //   这里把编制数**夹到不低于参战舰数**，让格位表给每艘舰都留位置。
-            //   ⚠ 只增不减：`formationCount0` 大于舰数时保持原值（战损后阵型仍按原编成留位）。
-            const _combatCnt = (fleet.units as any[]).reduce(
-                (acc: number, u: any) => acc + ((typeof u.formationSlot === 'number' && u.formationSlot >= 0) ? 1 : 0), 0);
-            // 槽位**去重**（自愈）：若多艘舰共用同一 `formationSlot`（增援/合并/分兵重编的遗留），
-            //   它们会被摆到**完全相同**的格位上 ⇒ 模型互相叠合、z-fighting ⇒ 镜头一动就
-            //   "某格忽有忽无"。按现有槽位序重编成 0..k-1（相对次序不变 ⇒ 阵型形状不变）。
-            {
-                const withSlot = (fleet.units as any[]).filter((u: any) => typeof u.formationSlot === 'number' && u.formationSlot >= 0);
-                const distinct = new Set(withSlot.map((u: any) => u.formationSlot)).size;
-                if (withSlot.length > distinct) {
-                    withSlot.sort((a: any, b: any) => (a.formationSlot - b.formationSlot));
-                    withSlot.forEach((u: any, i: number) => { u.formationSlot = i; });
-                    (fleet as any).formationCount0 = withSlot.length;
-                }
-            }
-            const n0 = Math.max(
-                Number((fleet as any).formationCount0) || 0,
-                _combatCnt,
-                1,
-            );
-            // 格距的**全部自变量**都进键（= formationSpacing(offs, hexRadius) 的输入）：
-            // formation / n0 / hexRadius 已含在上式里，这里把 hexRadius 抽成命名项，
-            // 作为 P1 前置 —— 一旦格距开始依赖舰长，只把舰长维度追加到 spacingSrc，
-            // 键即自动失效重建，不必再改键的结构。
-            // ⚠ 不能把 `_formSpacing` **本身**放进键：它是下面这个分支即将写入的产物，
-            //    首帧 undefined → 值会让键自失效、多跑一次 O(n) 重建（自指键）。
-            // 今天 (formation, n0, hexRadius) 已是全部自变量，故本项不改变任何行为。
-            const spacingSrc = String(this.hexRadius);
-            const formKey = `${fleet.formation || 'wedge'}:${n0}:${spacingSrc}`;
-
-            // [v14 ③1] 阵型过渡 morph：
-            //   · formKey 变化（换阵 / 兵力变化）时**保留旧 offsets**，记录旧/新像素偏移，
-            //     本帧起按 smoothstep 在 FORMATION_MORPH_DUR **秒**内逐 slotIdx 插值 ⇒ 单位平滑滑入新阵位；
-            //     （时长 = 真实时间 × 速度倍率，见下方 `_formMorphT` 推进处；v14.1 修复单位错误）
-            //   · **过渡中不响应二次换阵**：morph 进行时不接受新 formKey（键留在旧值），
-            //     完成后同一帧自动吸附到最新 formKey 并起新 morph ⇒ 天然排队，不会互相打架；
-            //   · morph 是**运行态叠加**：`_formOffsets`/`_formSpacing` 始终持有当前 formKey 的目标阵型，
-            //     缓存语义不被污染（键→产物 仍是纯函数）。
-            {
-                const dur = (fleet as any)._formMorphDur ?? 0;
-                const t = (fleet as any)._formMorphT ?? dur;
-                const morphingPrev = t < dur;
-                // ── [v99] **换阵卡死的自愈** ────────────────────────────────────
-                //   症状（用户实报）：托盘显示楔形，舰船却还是旧的纵阵排列。
-                //   机制：换阵按 `_formLayoutKey` 触发重建，重建被"morph 未完成"挡着；
-                //   而 morph 进度按**真实时间 × 速度倍率**推进 —— 入场暂停、变速、掉帧都可能
-                //   让它长期停在半路 ⇒ 阵型表永远是旧的，托盘却读 `fleet.formation`（新值）。
-                //   ⇒ 连续 3 秒都没走完（正常一次换阵 1~2 秒）就**强制收尾**，下一帧重建。
-                //   这只是兜底：正常换阵走不到这里。
-                if ((fleet as any)._formLayoutKey !== formKey && morphingPrev) {
-                    (fleet as any)._formMorphStall = ((fleet as any)._formMorphStall ?? 0) + dt;
-                    if ((fleet as any)._formMorphStall > 3) {
-                        (fleet as any)._formMorphT = dur;
-                        (fleet as any)._formMorphStall = 0;
-                    }
-                } else {
-                    (fleet as any)._formMorphStall = 0;
-                }
-                const morphingNow2 = ((fleet as any)._formMorphT ?? dur) < dur;
-                if ((fleet as any)._formLayoutKey !== formKey && !morphingNow2) {
-                    const offs = formationOffsets((fleet.formation || 'wedge') as FormationType, n0);
-                    const newSpacing = formationSpacing(offs, this.hexRadius);
-                    const prevOffsets: FormationCell[] | undefined = (fleet as any)._formOffsets;
-                    const prevSpacing: number = (fleet as any)._formSpacing ?? FORMATION_SPACING;
-                    if (prevOffsets) {
-                        // 各自用**自己的格距**折成像素偏移，插值后不再乘格距 ⇒ 格距变化也连续
-                        (fleet as any)._formMorphA = prevOffsets.map((c) => [c[0] * prevSpacing, c[1] * prevSpacing] as [number, number]);
-                        (fleet as any)._formMorphB = offs.map((c) => [c[0] * newSpacing, c[1] * newSpacing] as [number, number]);
-                        (fleet as any)._formMorphT = 0;
-                        (fleet as any)._formMorphDur = FORMATION_MORPH_DUR;
-                    }
-                    (fleet as any)._formLayoutKey = formKey;
-                    (fleet as any)._formOffsets = offs;
-                    // 格距：默认 28px；仅当 (半跨 × 28) 超出 hexRadius×4 的足迹预算时才压缩
-                    (fleet as any)._formSpacing = newSpacing;
-                }
-            }
-            // ── [v99] **阵位表改为"按当前阵型直接算"，不再信任缓存** ────────────────
-            //   病灶（多轮未解决的真因）：`_formOffsets` 是**由 formKey 驱动的懒缓存**，
-            //   而 `fleet.formation` 会在多处被改写（教范/姿态/计划/玩家指令）。
-            //   只要缓存与字段不同步（暂停期 update 不跑、morph 未收尾、或某处只改字段不重摆），
-            //   舰船用的就是旧阵型的格子、卡片显示的是新阵型的名字 ——
-            //   用户看到"卡片写楔形，船却是横阵/纵队"。
-            //   所有"在别处补一次重摆"的做法都只是在追这个缓存，永远会漏一条路径。
-            //   ⇒ 删掉这层信任：每帧按**当前** `fleet.formation` 算格子（纯函数 + memo，O(n)）。
-            const formOffsets: FormationCell[] = this.formationOffsetsFor(
-                String(fleet.formation || 'wedge'), n0,
-            );
+            // —— 阵型表（每帧按当前阵型直算，单一真源 config/formationLayout）——
+            const _combatUnits = (fleet.units as any[]).filter((u: any) => typeof u.formationSlot === 'number' && u.formationSlot >= 0 && u.sprite);
+            const n0 = Math.max(Number((fleet as any).formationCount0) || 0, _combatUnits.length, 1);
+            const _prevPlanKey = (fleet as any)._slotPlanKey;
+            const _prevPredOffs = (fleet as any)._formOffsets as FormationCell[] | undefined;
+            const _prevPredSpacing = Number((fleet as any)._formSpacing) || 0;
+            const _prevPredFacing = fleet.formFacing ?? fleet.facingSmooth ?? 0;
+            const formOffsets: FormationCell[] = this.formationOffsetsFor(String(fleet.formation || 'wedge'), n0);
             const formSpacing: number = formationSpacing(formOffsets, this.hexRadius);
+            const planKey = `${fleet.formation || 'wedge'}:${n0}:${String(this.hexRadius)}`;
+            (fleet as any)._formLayoutKey = planKey;
+            if ((fleet as any)._slotPlanKey !== planKey) {
+                // 阵型 / 编制 / 缩放变化 ⇒ 重新分配站位（就近 + 2-opt + 向后罚；兼容槽号重复/越界）。
+                //   [级联稳定] 分配输入取「上一阵型计划中的站位点」而非舰只当前散落位置：
+                //   换阵途中再次换阵时，承接的是"本来要去哪"而不是"慌乱中飘到哪" ⇒ 不级联扩散。
+                const assigned = assignStations(
+                    _combatUnits.map((u: any) => {
+                        const sl = u.formationSlot;
+                        if (_prevPlanKey && _prevPredOffs && _prevPredOffs[sl] && _prevPredSpacing > 0) {
+                            const [ox0, oy0] = rotateOffsetPx(_prevPredOffs[sl][0] * _prevPredSpacing, _prevPredOffs[sl][1] * _prevPredSpacing, _prevPredFacing, 1);
+                            return { x: fleet.x + ox0, y: fleet.y + oy0 };
+                        }
+                        return { x: Number(u.sprite.x) || 0, y: Number(u.sprite.y) || 0 };
+                    }),
+                    formOffsets, formSpacing, fleet.x, fleet.y, fleet.facingSmooth,
+                );
+                _combatUnits.forEach((u: any, i: number) => { u.formationSlot = assigned[i]; });
+                if ((fleet as any)._slotPlanKey) {
+                    (fleet as any)._stationTransitUntil = this.time.now + 14000;
+                    (fleet as any)._formationChangedAt = this.time.now;
+                    // 变阵战报（让「战术变化」可感知；3s 节流防抖）
+                    const _prevForm = String((fleet as any)._slotPlanKey).split(':')[0];
+                    const _newForm = String(fleet.formation || 'wedge');
+                    if (_prevForm !== _newForm
+                        && this.time.now - ((fleet as any)._lastFormationLogAt || -1e9) > 3000) {
+                        (fleet as any)._lastFormationLogAt = this.time.now;
+                        (this.store as any).addBattleLog?.({
+                            text: `${this.fleetDisplayName(fleet)} 变阵：${this.getFormationCnName(_prevForm)} → ${this.getFormationCnName(_newForm)}`,
+                            type: 'battle',
+                        });
+                    }
+                }
+                (fleet as any)._slotPlanKey = planKey;
+            }
             (fleet as any)._formOffsets = formOffsets;
             (fleet as any)._formSpacing = formSpacing;
-            // [v33 P0-2] 列位侧写（列位数组 + 归一基准）。按 offsets 引用记忆化 ⇒ 每舰队每阵型只算一次。
-            //   基准 = 该阵型在近/中/远三档的**等权平均** ⇒ 整场期望乘区恒 1.0，零净增益
-            //   （旧案矩阵三行均值不等 112.5/102.5/100，直接用等于给全部单位隐性 +5%）。
             const colProfile = columnProfileCached(fleet.formation || 'wedge', formOffsets);
+            const _transitActive = ((fleet as any)._stationTransitUntil || 0) > this.time.now;
+            // 真正处于「重组中」：换阵窗口内且上一帧仍有舰只明显偏离站位（> ~0.9 槽宽）。
+            //   （窗口只是上限；舰只归位后即使计时未到也不再判重组，避免防御减益/标签长期挂着。）
+            const _reformActive = _transitActive && ((fleet as any)._maxSlotGapNow ?? 1e9) > formSpacing * 0.9;
+            (fleet as any)._reformActive = _reformActive;
 
-            // [v14 ③1] 本帧 morph 权重（缓入缓出 smoothstep）；非过渡期为 1（直接用目标阵位）
-            const morphDurNow: number = (fleet as any)._formMorphDur ?? 0;
-            const morphTNow: number = (fleet as any)._formMorphT ?? morphDurNow;
-            const morphingNow = morphTNow < morphDurNow;
-            const morphA: [number, number][] | null = (fleet as any)._formMorphA ?? null;
-            const morphB: [number, number][] | null = (fleet as any)._formMorphB ?? null;
-            let morphE = 1;
-            if (morphingNow) {
-                const tt = Math.min(1, Math.max(0, morphTNow / morphDurNow));
-                morphE = tt * tt * (3 - 2 * tt);
-                // [v14.1 修复] `_formMorphT` 是**真实时间（秒）**，故必须用 update 的真实时间增量推进：
-                //   delta 是 update(time, delta) 第二参（毫秒）；夹 100ms 防单帧卡顿跳变；
-                //   × `dt`（= store.currentSpeedFactor 速度倍率）与全文件 `duration: xxx / dt` 约定同源。
-                //   ⇒ 1x 全长 FORMATION_MORPH_DUR=3.5 秒；3x ≈1.17 秒。
-                //   ⚠ 旧代码 `morphTNow + dt` 误把速度倍率当单位 ⇒ 实为 3.5 **帧**（60fps≈58ms），不成立。
-                (fleet as any)._formMorphT = Math.min(morphDurNow, morphTNow + (Math.min(delta, 100) / 1000) * dt);
+            // —— 编队半宽约束的转向角速度上限（外翼摆速 ≤ max(0.5, cruise×K) × turnMul）——
+            let _omegaCapForm = Infinity;
+            {
+                let _he = 0;
+                for (const c of formOffsets) _he = Math.max(_he, Math.hypot(c[0], c[1]));
+                const _rOuter = _he * formSpacing;
+                const _turnMul = FORMATIONS[(fleet.formation || 'wedge') as FormationType]?.turnMul ?? 1;
+                _omegaCapForm = formationOmegaCap(fleetBaseSpeed, _turnMul, _rOuter);
             }
+
+            // —— 舰队驱动（唯一积分入口）——
+            const _hardTurnBoost = (_isPlayerPrimary && (isOrderActive(this.playerTactical, 'hard_turn', this.time.now) || (isUltimateActive(this.playerTactical, this.time.now) && myFac.admiralId === 80)))
+                ? 2.5 : 1.0;
+            const _driveProfile = {
+                vMax: Math.max(0.05, kinProfile.vMax * _skillMods.mobility),
+                accel: Math.max(1e-5, kinProfile.accel * _skillMods.mobility),
+                omegaMax: Math.max(1e-5, kinProfile.omegaMax * _hardTurnBoost),
+                alphaMax: Math.max(1e-7, kinProfile.alphaMax * _hardTurnBoost),
+            };
+            if (_hardTurnBoost > 1) _omegaCapForm *= _hardTurnBoost;
+            // —— 期望速度（带符号：负 = 倒车推进：拖刀 / 近距脱离）——
+            let targetSpeed = 0;
+            let reverse = false;
+            let driftMul = 1;
+            if ((fleet.state === 'assembling' && distToTarget < 15) || distToTarget < 5) {
+                targetSpeed = 0;
+            } else if (_backing) {
+                targetSpeed = -fleetBaseSpeed * 0.55 * terrainSpeedMul;
+                reverse = true;
+            } else if (_retreatWithGuns) {
+                targetSpeed = -fleetBaseSpeed * terrainSpeedMul;
+                reverse = true;
+            } else if (isEngaging && fleet.state !== 'flaring' && distToTarget < 120 && !isRetreating) {
+                targetSpeed = 0.05 * retreatSpeedBonus * terrainSpeedMul;
+            } else if (fleet.stance !== 'defend') {
+                targetSpeed = fleetBaseSpeed * terrainSpeedMul * congestionSlowdown;
+                driftMul = congestionSlowdown;
+            }
+            if (!reverse && targetSpeed > 0 && desiredHeading != null) {
+                const _dH = headingGap(desiredHeading, fleet.facingSmooth);
+                targetSpeed *= thrustAlignFactor(_dH);
+                // 近距转弯半径限速（防「目标落在转弯半径内 ⇒ 绕着目标画圈」）：
+                //   航向差 > ~29° 且目标较近时把速度压到 0.9·ω_eff·d 以内 ⇒ 转弯半径 ≤ 剩余距离。
+                if (_dH > 0.5 && distToTarget > 1) {
+                    const _spdRatio = Math.min(1, Math.abs((fleet as any)._driveSpeed || 0) / _driveProfile.vMax);
+                    const _omEff = Math.min(_driveProfile.omegaMax * (1 - DRIVE_STEER_SPEED_PENALTY * _spdRatio), _omegaCapForm);
+                    targetSpeed = Math.min(targetSpeed, _omEff * distToTarget * 0.9);
+                }
+            }
+
+            const _driveOut = stepFleetDrive(_driveIn, {
+                desiredHeading,
+                cruiseSpeed: targetSpeed,
+                reverseAllowed: reverse,
+                arriveDist: distToTarget > 2 ? distToTarget : null,
+                omegaCap: _omegaCapForm,
+                driftX: repulseX * driftMul,
+                driftY: repulseY * driftMul,
+            }, _driveProfile, dt);
+            const _prevFx = fleet.x; const _prevFy = fleet.y;
+            fleet.x = _driveOut.state.x;
+            fleet.y = _driveOut.state.y;
+            fleet.vx = fleet.x - _prevFx;
+            fleet.vy = fleet.y - _prevFy;
+            fleet.facingSmooth = _driveOut.state.heading;
+            fleet.facingRate = _driveOut.state.omega;   // rad/帧@dt=1（与速度档无关，供转身暴露判据）
+            (fleet as any)._driveSpeed = _driveOut.state.speed;
+            (fleet as any)._driveOmega = _driveOut.state.omega;
+            (fleet as any)._driveVx = _driveOut.state.vx;
+            (fleet as any)._driveVy = _driveOut.state.vy;
+            (fleet as any).formFacing = _driveOut.state.heading;   // 阵面 = 刚体朝向（单一真源）
+            // 兼容旧运行态字段（3D 面板 / 外部复位残留）
+            (fleet as any)._uturn = false;
+            (fleet as any)._ctKNow = 1;
+            const _turnPhase = (_retreatWithGuns || _backing) ? 'disengage'
+                : (_reformActive ? 'reform'
+                    : (_driveOut.turnLoad > 0.35 && Math.abs(_driveOut.state.speed) > 0.03 ? 'turn' : 'cruise'));
+            (fleet as any)._combatControl = { phase: _turnPhase, phaseSeconds: 0 };
+            // 调试快照：驱动/阵型读数并入 _dbg（只写不读，不参与判定）
+            {
+                const d = (fleet as any)._dbg;
+                if (d) {
+                    d.spd = _driveOut.state.speed; d.om = _driveOut.state.omega;
+                    d.hdg = _driveOut.state.heading; d.des = desiredHeading;
+                    d.form = fleet.formation; d.omCap = _omegaCapForm;
+                }
+            }
+            // 给逐舰循环用：槽位速度解析前馈基 v_slot = v_fleet + ω × r（近轴心微扰）
+            const _slotBaseVx = Math.cos(fleet.facingSmooth) * _driveOut.state.speed;
+            const _slotBaseVy = Math.sin(fleet.facingSmooth) * _driveOut.state.speed;
+            const _slotOmega = _driveOut.state.omega;
+            const _slotHeading = fleet.facingSmooth;
 
             // [兵力折算·N 不变性] 本舰队按 classType 的实体数统计（每帧每舰队算一次，O(N)）。
             // 提督攻击加成 / 目标防御这类「原设计每个舰种只贡献一次」的平摊项，
@@ -9444,8 +9050,9 @@ export class BattleScene extends Phaser.Scene {
             //   新实现：按一个冷却周期**推进**（保留部署期错相 lastAtkTime 负偏移与黄金比例散相）；
             //   仅落后 >2 个周期（索敌空窗/倍率切换/刚接敌）才重新同步，且同步点带黄金比例
             //   确定性偏置 ⇒ 既不会追帧机枪，也不会重新同相。
+            const _salvoFireRateMul = (_isPlayerPrimary && isOrderActive(this.playerTactical, 'salvo', this.time.now)) ? 1.5 : 1.0;
             const advanceAtkPhase = (u: any, slotHint: number) => {
-                const ivl = u.atkInterval / dt;
+                const ivl = u.atkInterval / (Math.max(0.05, dt) * _salvoFireRateMul);
                 if (time - u.lastAtkTime > ivl * 2) {
                     u.lastAtkTime = time - ((slotHint * 0.6180339887) % 1) * ivl;
                 } else {
@@ -9457,241 +9064,49 @@ export class BattleScene extends Phaser.Scene {
             //   （isStopped 含 isEngaging）⇒ 舰队每帧各自微幅抖动 = 用户实报「摇头晃脑、左晃右晃、
             //   神经病一样」。整齐队列才是舰队该有的观感。
 
+            (fleet as any)._maxSlotGapNow = 0;
             fleet.units.forEach((u: any, index: number) => {
-                // v8：运输舰不在 `fleet.units` 里（基地侧独立资产，sprite 由 aux.x/y 独立驱动），
-                //   本循环天然只处理战斗舰 —— 不再需要 `isSupplyUnit` 提前 return。
-                // [阵型] 用部署期固定的 formationSlot，不用循环 index——
-                // fleet.units 在单位被击毁时会被 filter 重赋值，index 会整体前移导致幸存舰瞬移。
-                // 兜底 index：未写入 formationSlot 的路径退回循环下标 —— formOffsets 的长度本身就按 fleet.units.length 枚举，形态仍正确，不会塌到同一格。
-                // [v70] 掉头时的**格位身份反转**（用户预想：「原来的头部变成阵型的尾部，
-                //   原来的尾部变成阵型的头部，再适当调整下」，而不是大范围扫过）。
-                //
-                //   物理正解：掉头 = 停船 → 原地转舰首 → 舰队**换向**。
-                //   换向时每艘舰应去的是「新航向下的同序号槽位」——
-                //   由于阵型槽位沿舰首方向编号（前 0、中 1、后 2…），
-                //   舰首转 180° 后同序号槽位自然落到原队形的**对侧**，
-                //   于是「原头部(new 0) 跑到 new 尾部」= 首尾交换，且**每艘走直线**，
-                //   不绕中心公转 ⇒ 消除大范围阵型变换。
-                //
-                //   实现：`slotFlip` 标记在 reform 起始帧置位一次，
-                //   用 (formationCount0-1 - slotIdx) 取对侧槽位（对称阵型的标准做法）。
-                //   ⚠ 非对称/越界时回退原 slot（不越界、不塌中心）。
-                const rawSlot = (typeof u.formationSlot === 'number' && u.formationSlot >= 0)
-                    ? u.formationSlot
-                    : index;
-                let slotIdx = rawSlot;
-                const fc0 = (fleet as any).formationCount0;
-                if ((fleet as any)._slotFlip && typeof fc0 === 'number' && fc0 > 0 && rawSlot < fc0) {
-                    slotIdx = fc0 - 1 - rawSlot;
-                }
-                // [v14 ③1] 阵位像素偏移：过渡中 = 旧/新像素偏移按 morphE 插值；否则 = 目标阵位 × 格距
-                // [FIX-stance-snap] 越界槽位兜底 [0,0] → ringCell()：旧实现把越界单位全塌到舰队中心，
-                //   姿态/阵型切换瞬间一眼就是"全体极速吸向一个固定点"。
-                let ox: number; let oy: number;
-                if (morphingNow && morphA && morphB) {
-                    // morphA/B 是**像素**偏移（建表时已乘格距）⇒ 越界兜底 ringCell 也要折算成像素，
-                    // 否则槽位越界单位会在过渡期塌回距中心 1~3px（"吸中心"回潮，审查 P2①）。
-                    const ringPx = ringCell(slotIdx);
-                    const rp: [number, number] = [ringPx[0] * formSpacing, ringPx[1] * formSpacing];
-                    const _slotRank = (() => {
-                        const f: any = fleet;
-                        const fc0 = f.formationCount0;
-                        const flip = !!f._slotFlip;
-                        const sig = `${f.units?.length ?? 0}:${fc0 ?? 0}`;
-                        if (f.__slotRank && f.__slotRank.sig === sig) return f.__slotRank;
-                        const ids: number[] = [];
-                        for (const uu of (f.units as any[]) || []) {
-                            const raw = (typeof uu.formationSlot === 'number' && uu.formationSlot >= 0) ? uu.formationSlot : -1;
-                            if (raw < 0) continue;
-                            ids.push((flip && typeof fc0 === 'number' && fc0 > 0 && raw < fc0) ? fc0 - 1 - raw : raw);
-                        }
-                        ids.sort((a, b) => a - b);
-                        const m = new Map<number, number>();
-                        ids.forEach((sl, i) => { if (!m.has(sl)) m.set(sl, i); });
-                        // dense = 号段恰好 0..k-1（既无空洞、也无越界）
-                        const dense = ids.length > 0 && ids[ids.length - 1] + 1 === ids.length;
-                        const out = { sig, m, dense };
-                        f.__slotRank = out;
-                        return out;
-                    })();
-                    // ── [v99] 阵位号 → **格位下标**（号段稀疏时必须压缩）────────────────────
-                    //   症状（用户实报）：楔形"排头一艘、中间空一块、后面一整片"。
-                    //   机制：格位表长度 = 编制数，而单位的 `formationSlot` 可能**有洞**
-                    //   （分兵/增援/合并都会留下空号）。旧实现直接取 `formOffsets[slot]`：
-                    //   空号对应的格位没人站 ⇒ 阵型被"缝隙"撑开 ⇒ 前面孤零零一艘、后面一整片。
-                    //   ⇒ 稀疏时按**名次**压缩（第几个号站第几格）；稠密时用原号，行为逐位不变。
-                    const cellIdx = (() => {
-                        if (_slotRank.dense && slotIdx >= 0 && slotIdx < formOffsets.length) return slotIdx;
-                        const r = _slotRank.m.get(slotIdx);
-                        return r !== undefined ? Math.min(r, formOffsets.length - 1) : Math.min(slotIdx, formOffsets.length - 1);
-                    })();
-                    const a = morphA[cellIdx] || morphB[cellIdx] || rp;
-                    const b = morphB[cellIdx] || rp;
-                    ox = a[0] + (b[0] - a[0]) * morphE;
-                    oy = a[1] + (b[1] - a[1]) * morphE;
-                } else {
-                    // 非过渡分支的 cell 为**格位**单位，下方统一乘 formSpacing ⇒ ringCell 直接可用
-                    const _slotRank = (() => {
-                        const f: any = fleet;
-                        const fc0 = f.formationCount0;
-                        const flip = !!f._slotFlip;
-                        const sig = `${f.units?.length ?? 0}:${fc0 ?? 0}`;
-                        if (f.__slotRank && f.__slotRank.sig === sig) return f.__slotRank;
-                        const ids: number[] = [];
-                        for (const uu of (f.units as any[]) || []) {
-                            const raw = (typeof uu.formationSlot === 'number' && uu.formationSlot >= 0) ? uu.formationSlot : -1;
-                            if (raw < 0) continue;
-                            ids.push((flip && typeof fc0 === 'number' && fc0 > 0 && raw < fc0) ? fc0 - 1 - raw : raw);
-                        }
-                        ids.sort((a, b) => a - b);
-                        const m = new Map<number, number>();
-                        ids.forEach((sl, i) => { if (!m.has(sl)) m.set(sl, i); });
-                        // dense = 号段恰好 0..k-1（既无空洞、也无越界）
-                        const dense = ids.length > 0 && ids[ids.length - 1] + 1 === ids.length;
-                        const out = { sig, m, dense };
-                        f.__slotRank = out;
-                        return out;
-                    })();
-                    // ── [v99] 阵位号 → **格位下标**（号段稀疏时必须压缩）────────────────────
-                    //   症状（用户实报）：楔形"排头一艘、中间空一块、后面一整片"。
-                    //   机制：格位表长度 = 编制数，而单位的 `formationSlot` 可能**有洞**
-                    //   （分兵/增援/合并都会留下空号）。旧实现直接取 `formOffsets[slot]`：
-                    //   空号对应的格位没人站 ⇒ 阵型被"缝隙"撑开 ⇒ 前面孤零零一艘、后面一整片。
-                    //   ⇒ 稀疏时按**名次**压缩（第几个号站第几格）；稠密时用原号，行为逐位不变。
-                    const cellIdx = (() => {
-                        if (_slotRank.dense && slotIdx >= 0 && slotIdx < formOffsets.length) return slotIdx;
-                        const r = _slotRank.m.get(slotIdx);
-                        return r !== undefined ? Math.min(r, formOffsets.length - 1) : Math.min(slotIdx, formOffsets.length - 1);
-                    })();
-                    const cell: FormationCell = formOffsets[cellIdx] || ringCell(slotIdx);
-                    ox = cell[0] * formSpacing; oy = cell[1] * formSpacing;
-                }
-                // [R10-B1] 阵位旋转改用限速平滑后的舰首朝向（原为瞬时 fAngle ⇒ 大角度转向时
-                //   单位目标位瞬时绕中心旋转、直线 lerp 追过去"穿心" ⇒ 视觉"缩成一团再展开"）
-                // [v31-D] 阵位旋转改用 **formFacing（阵型朝向 = 实际航向的低通）**，
-                //   不再用 `facingSmooth`（舰首朝向）—— 后者会让阵型随舰首转身**绕中心画圆**，
-                //   与"战舰各自缓慢转身"正相反（这正是用户第三次反馈的精确来源）。
-                const _ff = (fleet as any).formFacing ?? fleet.facingSmooth;
-                // [v73] **紧凑转**：转向期间把阵型横向（lateral）分量收拢。
-                //   ox/oy 是阵型格位的纵向/横向偏移（格位单位 × formSpacing）。
-                //   只压 lateral（横向）不压 along（纵向）⇒ 纵队变密、横队变窄，
-                //   但首尾次序不变 ⇒ 视觉是"收拢再展开"，不是"重排"。
-                //   ⚠ 只作用于**槽位目标**，不影响 u.sprite 实际位置 ⇒ 船自己会
-                //     沿直线走近的新槽位（stepShipSlotFollow 的既有行为）。
-                // 视觉兜底：任何情况下横向不得压到 72% 以下 —— 再窄就"读不出楔形"了，
-                // 而收拢带来的 ω 收益在 72% 时已经拿到大半（ω ∝ 1/半宽）。
-                const _ctK = Math.max(0.72, 1 - ((fleet as any)._compactKeep ?? 0) * ((fleet as any)._compactTurn ?? 0));
-                // 调试快照：横向压缩系数（1 = 未收拢）。面板直接读它，用来判断"窄带是不是压出来的"。
-                (fleet as any)._ctKNow = _ctK;
-                // ⚠ 旋转公式收敛到 formationLayout.rotateOffsetPx（与建舰期 placeUnitsAtFormationSlots
-                //   同一实现）—— 两处各自内联会让"第一帧阵型"与"逐帧目标位"漂移。
-                const [rx, ry] = rotateOffsetPx(ox, oy, _ff, _ctK);
-
-
+                // ═══ [战术运动 v2] 逐舰站位：解析槽速前馈 + 本舰种运动学（不再追槽 / 插值 / 翻转）═══
+                //   舰载机（isFighter / formationSlot<0）不占阵位、不参与站位（只在接战由 fighterWaves 释放）。
+                const _isFighterUnit = (u as any).isFighter === true
+                    || typeof u.formationSlot !== 'number' || u.formationSlot < 0;
+                const rawSlot = (typeof u.formationSlot === 'number' && u.formationSlot >= 0) ? u.formationSlot : index;
+                const slotIdx = Math.max(0, Math.min(formOffsets.length - 1, rawSlot));
+                const cell: FormationCell = formOffsets[slotIdx] || ringCell(slotIdx);
+                const [rx, ry] = rotateOffsetPx(cell[0] * formSpacing, cell[1] * formSpacing, (fleet.formFacing ?? fleet.facingSmooth ?? 0), 1);
                 const targetUnitX = fleet.x + rx;
                 const targetUnitY = fleet.y + ry;
-                const uDist = Phaser.Math.Distance.Between(u.sprite.x, u.sprite.y, targetUnitX, targetUnitY);
-                // [取证] 阵位拉扯量诊断快照（只写不读、不参与判定；L2 探针 _probe_slip3 读取）。
-                (u as any)._slotGap = uDist;
-
-                // [FIX-stance-snap → v21 JIT → P2] 阵位追踪演进：比例 lerp（8%/帧）→ 限速直线
-                //   （moveTowardsAtSpeed 固定预算）→ 加速度向量（stepShipSlotFollow，见下）。
-                //   历次修的都是同一类观感——「极速吸向固定点 / 神经质抖动 / 无质量感」。
-                // [P2] 舰级加速度向量推进（fleetKinematics.stepShipSlotFollow，替换几何平移）：
-                //   期望速度 = 槽速前馈 + Arrive 制动项 ⇒ 「布阵按到槽时间提前转向」（前馈使船头
-                //   提前响应槽横移/换阵 morph）+ 零超调收敛；|dv/dt| ≤ accel 与转速 ≤ ω_max
-                //   （UNIT_MOTION_LIMITS）双约束 = 质量感。到位死区由 ARRIVE_EPS 内生，
-                //   不再需要外部"死区门控"——**贴槽时前馈必须继续生效**（舰队移动中）。
-                //   状态 (u as any)._kin 承载滞回量（vx/vy/上帧槽位）；位置真源仍为 sprite
-                //   （外部瞬移/重生不积累积分误差），速度真源 = _kin.vx/vy。
-                // [v100b] **集结期硬锁**（用户裁定：开场就是正确阵型并固定下来）：
-                //   集结期（assembling）阵位表与摆位都已是最终口径，此期间不需要"追踪"——
-                //   直接把舰钉在槽位上。收益：① 开场第一帧即完整楔形（此前是"摆好位→
-                //   被追踪限速/入场微机动拉出残差→整队斜线爬回"的彗尾形态）；
-                //   ② 集结结束转入战斗时残差恒为 0，追踪从零误差起步。
-                //   集结期收到移动指令也成立：槽位随锚点走，硬锁 = 刚体阵型平移。
-                //   ⚠ 换阵 morph / 掉头反转（_slotFlip）期间不锁——那两处需要插值动画。
-                if (fleet.state === 'assembling' && !morphingNow && !(fleet as any)._slotFlip) {
-                    const _kl = (u as any)._kin ?? {};
-                    (u as any)._kin = { ..._kl, vx: 0, vy: 0, slotX: targetUnitX, slotY: targetUnitY };
-                    u.sprite.x = targetUnitX;
-                    u.sprite.y = targetUnitY;
+                let uDist = 0;
+                if (_isFighterUnit) {
+                    if (typeof (u as any).visHeading !== 'number') (u as any).visHeading = _slotHeading;
                 } else {
-                    const _kp = (u as any)._kin ?? {};
-                    // ── [v99] **追踪速度上限必须含舰队自身速度** ─────────────────────
-                    //   病灶（多轮未定位到）：`UNIT_MOTION_LIMITS.maxSpeed = 0.9 px/帧` 是
-                    //   **绝对**上限，而舰队的巡航速度可以超过它（速度倍率 137%、300% 更甚）。
-                    //   ⇒ 格位比船跑得快，船永远追不上自己的格位，
-                    //     整支舰队**恒定居后一个固定量**（实测 u0 比锚点偏 (-155,-174)，
-                    //     方向与航向相反），阵型与格位网格错开；减速/停船时又"自愈"。
-                    //   物理上正确的关系是：编队内舰只**随舰队同速前进**，
-                    //     0.9 那个上限只该约束"阵位内的相对机动"。
-                    //   ⇒ 传入的 maxSpeed = 舰队当前速度 + 原相对上限。
-                    // [v100] **停船后的追赶预算**（v99 只修了"巡航追不上"，没修"停船追不上"）：
-                    //   转向期槽位横向摆速 ≈ ω×r（大舰队外缘 ~6px/帧）≫ 0.9 相对上限，
-                    //   巡航期被 `+fleetSpd` 掩盖；舰队一停（vx/vy≈0）叠加项消失，
-                    //   数百 px 的机动残差要以 0.9px/帧爬 —— 正是"排头一艘+空一段+
-                    //   后面一截 / 偶尔自己变好 / 右键移动（恢复巡航叠加）后变好"的真因。
-                    //   预算 = 残差自适应（slotTrackingMaxSpeed）+ 舰队速度；稳态残差
-                    //   ≤ SMALL_GAP 时逐位还原旧行为。uDist 就是本帧算好的槽距，零额外开销。
-                    const _fleetSpd = Math.hypot(Number(fleet.vx) || 0, Number(fleet.vy) || 0);
-                    const _kinLimits = _fleetSpd > 1e-6
-                        ? { ...UNIT_MOTION_LIMITS, maxSpeed: slotTrackingMaxSpeed(UNIT_MOTION_LIMITS.maxSpeed, uDist) + _fleetSpd }
-                        : { ...UNIT_MOTION_LIMITS, maxSpeed: slotTrackingMaxSpeed(UNIT_MOTION_LIMITS.maxSpeed, uDist) };
-                    const _kn = stepShipSlotFollow(
-                        {
-                            x: u.sprite.x, y: u.sprite.y,
-                            vx: _kp.vx ?? 0, vy: _kp.vy ?? 0,
-                            slotX: _kp.slotX, slotY: _kp.slotY,
-                        },
-                        targetUnitX, targetUnitY, _kinLimits, dt,
+                    // 槽位速度（解析式）：v_fleet + ω × r（刚体运动学精确前馈，无差分噪声）
+                    const _slotVx = _slotBaseVx - _slotOmega * ry;
+                    const _slotVy = _slotBaseVy + _slotOmega * rx;
+                    let _stn: any = (u as any)._station;
+                    if (!_stn
+                        || Math.abs(_stn.x - u.sprite.x) > 8 || Math.abs(_stn.y - u.sprite.y) > 8) {
+                        // 首次 / 外部瞬移（部署重摆、分兵归队）⇒ 从当前位置冷启动
+                        _stn = { x: u.sprite.x, y: u.sprite.y, vx: 0, vy: 0, heading: _slotHeading, omega: 0 };
+                    }
+                    const _stnLimits = stationLimitsOf(u.classType);
+                    const _stnDist0 = Math.hypot(targetUnitX - _stn.x, targetUnitY - _stn.y);
+                    const _stnTransit = _transitActive || _stnDist0 > formSpacing * 2.2;
+                    const _stnRes = stepStation(
+                        _stn, targetUnitX, targetUnitY, _slotVx, _slotVy,
+                        _slotHeading, _stnLimits, dt, _stnTransit,
                     );
-                    (u as any)._kin = _kn;
-                    u.sprite.x = _kn.x;
-                    u.sprite.y = _kn.y;
+                    (u as any)._station = _stnRes.state;
+                    (u as any)._stationSpeed = Math.hypot(_stnRes.state.vx, _stnRes.state.vy);
+                    u.sprite.x = _stnRes.state.x;
+                    u.sprite.y = _stnRes.state.y;
+                    uDist = _stnRes.dist;
+                    (u as any)._slotGap = uDist;
+                    if (uDist > ((fleet as any)._maxSlotGapNow || 0)) (fleet as any)._maxSlotGapNow = uDist;
+                    (u as any).visHeading = _stnRes.state.heading;
+                    u.sprite.rotation = (u as any).visHeading;
                 }
-                 
-                u.sprite.setAlpha(uDist > 320 ? 0.4 : 1.0);
-                // [v47 visHeading] 逐舰物理舰首 = 跟随**自身位移航迹**（限速 UNIT_VIS_TURN_RATE×dt）。
-                // [v74] **舰首朝向 = 舰队姿态**（v73 刚体模型的直接结果）。
-                //
-                //   v47~v73 用 `_wantH = atan2(_dy,_dx)`（自身位移差分）求舰首方向，
-                //   并在拖刀/掉头/近静止时用 `_rigid` 例外锁舰队朝向。
-                //   用户实报「近景各种朝向的舰船都有，朝向乱七八糟」——
-                //   根因是刚体模型下每舰位移 = 中心位移 + **旋转分量**，两者方向不同：
-                //     ① 紧凑转压缩 lateral ⇒ 每舰产生与舰队朝向**垂直**的位移
-                //     ② 推力硬上限 ⇒ 惯性滑行（中心速度旧方向 ≠ 队列姿态新方向）
-                //     ③ 每舰位置不同 ⇒ 旋转分量不同 ⇒ **每舰朝向各不相同**
-                //
-                //   物理正解：**刚体航行时所有舰船姿态一致**。舰首朝向由舰队姿态
-                //     （facingSmooth = 刚体 heading）单点给出，不由逐舰位移决定。
-                //   ⚠ 战舰允许**惯性滑行**（速度 ≠ 舰首方向）—— 这是"重"的体现，不是侧滑 bug。
-                //   ⚠ 拖刀（舰首朝敌、质心后退）仍成立：fAngle 已设为朝敌，
-                //     facingSmooth 追它 ⇒ 舰首朝敌而质心后退，无需位移差分参与。
-                // [v74] **舰首朝向 = 舰队姿态，始终**（彻底删除位移差分路径）。
-                //
-                //   用户实报：「近景中各种朝向的舰船都有，朝向乱七八糟」。
-                //
-                //   根因（v73 刚体模型下的结构性冲突）：
-                //     `_wantH = atan2(_dy, _dx)` 用**自身位移差分**求舰首方向，
-                //     但刚体模型下每舰位移 = 中心位移 + 旋转分量，两者方向不同：
-                //       ① 紧凑转压缩 lateral ⇒ 每舰产生**横向位移**（与舰队朝向垂直）
-                //       ② 推力硬上限产生惯性滑行 ⇒ 中心速度（旧方向）≠ 队列姿态（新方向）
-                //       ③ 每舰位置不同 ⇒ 旋转分量不同 ⇒ **每舰朝向各不相同**
-                //     ⇒ 视觉上「朝向乱七八糟」（截图实证）。
-                //
-                //   物理正解：**刚体航行时所有舰船姿态一致**。舰首朝向由舰队姿态
-                //     （facingSmooth，即刚体的 heading）决定，不由逐舰位移决定。
-                //     ⚠ 战舰允许**惯性滑行**（速度方向 ≠ 舰首方向）—— 这正是"重"的体现，
-                //       不是要修正的侧滑。v47 时代用位移差分是为了"消除侧滑观感"，
-                //       但那是在"舰队中心 = 无质量点"的旧架构下的补丁；刚体模型下
-                //       舰队朝向本身就是运动意图方向，舰首朝它就是正确的。
-                //     ⚠ 拖刀（舰首朝敌、位移后退）仍成立：fAngle 已被设为朝敌，
-                //       facingSmooth 追它 ⇒ 舰首朝敌而质心后退，无需位移差分参与。
-                const _wantH = fleet.facingSmooth ?? fleet.facingAngle ?? fAngle;
-                if (typeof (u as any).visHeading !== 'number') (u as any).visHeading = _wantH;
-                (u as any).visHeading = rateLimitAngle((u as any).visHeading, _wantH, UNIT_VIS_TURN_RATE * dt);
-                u.sprite.rotation = (u as any).visHeading;
+                                u.sprite.setAlpha(uDist > 320 ? 0.4 : 1.0);
 
                 // 舰头方向补偿：原图舰头朝上(-Y)，容器+X轴对应舰队前进方向
                 // 需要将原图顺时针转 90°(π/2)，使舰头从"上"转到"右"(容器前进方向)
@@ -9710,12 +9125,12 @@ export class BattleScene extends Phaser.Scene {
 
                 // 尾焰：仅在移动时显示，带闪烁/脉动效果
                 // isMoving 判断与速度挂钩：移动越快尾焰越亮越长
-                const isMoving = uDist > 5;
+                const isMoving = ((u as any)._stationSpeed ?? 0) > 0.025;
                 const flameShape = u.sprite.getByName('flame') as any;
                 if (flameShape) {
                     flameShape.setVisible(isMoving);
                     if (isMoving) {
-                        const speedFactor = Math.min(1, uDist / 60);
+                        const speedFactor = Math.min(1, ((u as any)._stationSpeed ?? 0) / 0.8);
                         const phase = time * 0.018 + slotIdx * 0.7;
                         // 增强闪烁幅度，让动画效果明显
                         const flicker = 0.75 + Math.sin(phase * 1.3) * 0.20 + Math.sin(phase * 2.7) * 0.08;
@@ -9832,49 +9247,18 @@ export class BattleScene extends Phaser.Scene {
                         // [FIX-volley] 相位推进（原 u.lastAtkTime = time 会把全体冷却钉回同一时刻 → 齐射同步）
                         advanceAtkPhase(u, slotIdx);
                         const targetFac = this.factionMap.get(targetShip.factionId);
-                        
-                        const unitSupplyFactor = u.supply > 30 ? 1.0 : 0.5;
-                        // 士气衰减：士气越低伤害越低（100→1.0，0→0.6），与补给衰减叠乘
                         const flMorale1 = (fleet.morale === undefined ? 100 : fleet.morale);
-                        const moraleDmgMult = 0.6 + 0.4 * (flMorale1 / 100);
                         const admAtk = myFac.admiralStats?.attack || 0;
                         const tgtDef = targetFac?.admiralStats?.defense || 0;
-                        // [兵力折算·N 不变性] 平摊项按本舰队同型实体数摊分（见循环外 classTypeCount 注释）：
-                        // 同型 n 个实体各承担 1/n，聚合后每个舰种恰好贡献一次，与 N 无关。
                         const typeShare = typeShareOf(u.classType);
-                        
-                        // 【待改4】补给→防御连续衰减（去掉 supply=0 断崖：原实现 supply 一归零防御瞬间清零 → 级联崩盘）
-                        // supply≥50 满防御，supply=0 仍有 30% 底，线性过渡。
-                        // [FIX-volley·B] 提督权重上调：原 攻0.2/防0.1 时提督属性满级与白板差距仅 ~15%，
-                        //   用户实报"提督属性全面碾压却被一轮齐射秒"——齐射同步修复外，属性差异必须可感。
-                        //   攻 0.2→0.5、防 0.1→0.2（仍 ÷typeShare 保 N 不变性，量纲同 economy v4）。
-                        const supplyDefFactor = 0.3 + 0.7 * Math.max(0, Math.min(1, targetShip.supply / 50));
-                        // [v33 P1-4.3] 阵型崩溃 → **受击方**防御乘区（旧案「防御 −50%」）。
-                        // [v86] 受击方 = fireTargetFleet（**不是** closestEnemyFleet）。
-                        //   用户实报「舰队突然卡住不动」+ 控制台 `Cannot read properties of null (reading
-                        //   '_formationCollapsed')` ⇒ return_fire 模式下受击方是 attackerFleet，
-                        //   而 closestEnemyFleet 可为 null ⇒ 抛异常 ⇒ **update 中断 ⇒ 全场舰队停摆**。
-                        //   且语义本就用错：本行是"**受击方**防御乘区"，必须用受击方。
-                        const tgtCollapseDefMul = collapseMuls((fireTargetFleet as any)._formationCollapsed === true).def;
-                        const effectiveDef = ((targetShip.def + Math.floor(tgtDef * 0.2)) / typeShare) * supplyDefFactor * tgtCollapseDefMul;
-                        // P1 地形闪避减伤（星云 +20%；表见 config/terrainEffects.ts）
-                        // [v86] 同上：地形闪避须取**受击方**坐标（受击方 = fireTargetFleet）。
-                        const terrainDodge = this.getTerrainDodgeMul(fireTargetFleet.x, fireTargetFleet.y);
-                        let baseDmg = (((u.atk + Math.floor(admAtk * 0.5) / typeShare) * unitSupplyFactor) - effectiveDef) / terrainDodge;
-                        if (resolveClassTypeCn(u.classType) === '电子' || resolveClassTypeCn(u.classType) === '无') baseDmg = (u.atk + Math.floor(admAtk * 0.1) / typeShare) * unitSupplyFactor / terrainDodge;
 
-                        // ── [v33 P0-3] 方向装甲：前 / 侧 / 后（收口替换原"仅 >135° 背击 ×1.5"）──────
-                        //   原实现只有一档背击、且装甲是单值 ⇒ **舰种编成在战术层没有形状差异**
-                        //   （高速战舰与盾战舰除 hp/def 标量差外，挨打方式完全一样）。
-                        //   现按**受击舰自身舰种**的三向装甲取倍率（逐舰而非舰队均值：伤害本就结算在
-                        //   具体 targetShip 上，逐舰粒度更细、可从侧后专打高战的薄侧，且省一次加权遍历）。
-                        //   ⚠ 参考系优先取**实际运动方向**：`formFacing` 是低通平滑值，急转/撤退时会与
-                        //     新航向背离 ⇒ 用它会出"背向敌人却在挨正面的伤"的观感矛盾。
-                        //     速度过低（换向瞬间/停船）才回退，阈值 DIRECTION_ARMOR.MIN_SPD2_FOR_MOTION。
-                        // [v86] 以下三处同为**受击方**语义（`tgt` = target）：受击方自身运动方向
-                        //   用于判定"我从哪一侧挨打"，必须取 `fireTargetFleet`。
-                        //   ⚠ 用 `closestEnemyFleet` 不仅语义错，且它在 return_fire 模式下可为 null
-                        //     ⇒ 抛异常 ⇒ update 中断 ⇒ **全场停摆**（用户实报"舰队卡住不动"）。
+                        // ── 提督被动特技正式接入攻防与士气光环 ──
+                        const atkSkillMods = _skillMods;
+                        const defSkillMods = this.skillModsOf(fireTargetFleet);
+                        const baseAtkWithSkill = (u.atk + Math.floor(admAtk * 0.5) / typeShare) * atkSkillMods.attack;
+                        const targetDefWithSkill = ((targetShip.def + Math.floor(tgtDef * 0.2)) / typeShare) * defSkillMods.defense;
+
+                        // ── 受击方向与攻方侧舷射界判定 ──
                         const tgtSpd2 = (fireTargetFleet.vx || 0) * (fireTargetFleet.vx || 0)
                                       + (fireTargetFleet.vy || 0) * (fireTargetFleet.vy || 0);
                         const tgtFacing = tgtSpd2 > 0.25
@@ -9883,99 +9267,73 @@ export class BattleScene extends Phaser.Scene {
                         const angleToAttacker = Math.atan2(u.sprite.y - fireTargetFleet.y, u.sprite.x - fireTargetFleet.x);
                         let angleDiff = Math.abs(angleToAttacker - tgtFacing);
                         if (angleDiff > Math.PI) angleDiff = 2 * Math.PI - angleDiff;
-
                         const hitSide = hitSideFromAngle(angleDiff);
-                        let backstabMulti = dirArmorMul(hitSide, targetShip.classType || '无');
-                        /* [v108] **阵型侧翼特性**：接在既有方向装甲乘区之后（全仓唯一消费点，
-                           不新造第二套方向判定）。语义：同一次绕后，打横阵/楔形侧翼比打圆阵更疼。
-                           `flankVulnMul`：楔 1.30 / 纺锤 1.40（窄列最怕侧击）/ 横 1.15 / 方 0.95 / 圆 0.80。
-                           与"转得慢"配对成立：圆阵最耐侧后、但转身最笨（turnMul 0.80）——
-                           代价是**来不及把正面转过去**，收益是**被绕后也不致命**。 */
-                        {
-                            const _defForm = (fireTargetFleet as any)?.formation || 'wedge';
-                            const _fv = FORMATIONS[_defForm as FormationType]?.flankVulnMul;
-                            if (typeof _fv === 'number' && Number.isFinite(_fv)) backstabMulti *= _fv;
-                            /* [v108] **转身窗口暴露**：正在大角速度转向的舰队，侧面/背面更挡不住。
-                               意义：让"什么时候转"成为决策 —— 转得慢本身不致命，**在敌人面前转**才致命。
-                               只在非正面受击时生效（正面转不影响正面装甲），倍率 1.15 与既有
-                               `DIRECTION_CRIT_MIN` 阈值同量级，不会单独把普通命中变成暴击。 */
-                            const _turnRate = Math.abs(Number((fireTargetFleet as any).facingRate) || 0);
-                            if (hitSide !== 'front' && _turnRate > TURN_EXPOSURE_RATE) backstabMulti *= TURN_EXPOSURE_MUL;
-                        }
-                        // [v99] 攻方朝向乘区（与上面的受击方装甲是**两个独立乘区**）：
-                        //   前向主炮齐射 1.00 / 侧舷全炮门 1.25 / 尾向不奖励。
-                        //   用户要求「侧舷能打，而且伤害增加」—— 若只放宽射界不加这项，
-                        //   "横着打"会变成零代价：不用转舰首、还能开火，等于奖励坏姿态。
-                        //   与受击方后部装甲（1.00~2.00）叠加 ⇒ "绕到敌后用侧舷打尾部"收益最高。
+
                         const _bowRef = typeof (u as any).visHeading === 'number'
                             ? (u as any).visHeading
                             : (fleet.facingSmooth ?? fleet.facingAngle ?? 0);
                         const _bearingToTargetShip = Math.atan2(
                             targetShip.sprite.y - u.sprite.y, targetShip.sprite.x - u.sprite.x,
                         );
-                        const _atkOffAxis = Math.atan2(
+                        const _atkOffAxis = Math.abs(Math.atan2(
                             Math.sin(_bearingToTargetShip - _bowRef),
                             Math.cos(_bearingToTargetShip - _bowRef),
-                        );
-                        const attackerOrientMul = attackerOrientationMul(_atkOffAxis);
-                        // ⚠ 这里**不要**加"背面至少 ×1.5"的保底：那会让 空母 1.34 / 补给 1.32 / 电子 1.44
-                        //   全部被抬到 1.5，把刚在台架上验证过的"装甲偏序"重新抹平
-                        //   —— 与 EXP 从 0.5 改到 0.30 修的是**同一个错误**（clamp/保底吃掉区分度）。
-                        //   CRIT! 提示的阈值是 1.2（既有口径），不为提示而改动数值。
-                        if (backstabMulti >= DIRECTION_CRIT_MIN) {
-                            const critText = this.add.text(targetShip.sprite.x, targetShip.sprite.y - 15, 'CRIT!', { fontSize: '10px', color: '#fbbf24', fontStyle: 'bold' }).setOrigin(0.5);
-                            this.tweens.add({ targets: critText, y: targetShip.sprite.y - 30, alpha: 0, duration: 800 / dt, onComplete: () => critText.destroy() });
-                        }
-                        // 隐身奇袭加成：隐身舰队破隐后首次攻击 +30%
-                        if ((fleet as any).ambushReady) {
-                            (fleet as any).ambushReady = false;
-                            backstabMulti *= 1.3;
-                            const ambushText = this.add.text(targetShip.sprite.x, targetShip.sprite.y - 25, 'AMBUSH!', { fontSize: '10px', color: '#06b6d4', fontStyle: 'bold' }).setOrigin(0.5).setDepth(50);
-                            this.tweens.add({ targets: ambushText, y: targetShip.sprite.y - 40, alpha: 0, duration: 800 / dt, onComplete: () => ambushText.destroy() });
-                        }
+                        ));
+                        const isBroadside = _atkOffAxis >= (Math.PI / 3) && _atkOffAxis <= (Math.PI * 0.6);
 
-                        // ── 指挥点修正：伤害倍率（isDefending=驻守姿态时激活护盾分支）──
+                        // ── 外部战术爆发（CP 技能 + 敌方未被打断蓄力 + 玩家名将大招 + 电子干扰减伤）──
                         const isFleetDefending = fleet.stance === 'defend';
                         const cpDmgMult = this.cpState ? getDamageMultiplier(this.cpState, fleet.id, isFleetDefending, fleet.factionId) : 1.0;
-                        // ── 指挥点修正：士气加成（morale_rally 等 morale 效果 → 每10点士气+3%伤害）──
                         const cpMorale = this.cpState ? getMoraleModifier(this.cpState, fleet.id, fleet.factionId) : 0;
-                        const cpMoraleMult = 1.0 + Math.max(0, cpMorale) * 0.003;
-                        // P4b 逆境宣言buff：+15%伤害
-                        const adversityMult = (fleet._adversityBuffUntil && this.time.now < fleet._adversityBuffUntil) ? 1.15 : 1.0;
-                        // P5 决战时刻buff：+20%伤害
-                        const finalMult = fleet._finalBattle ? 1.2 : 1.0;
-                        // v29：撤退档位 → 火力乘区（脱离接触保留 70% / 撤离 40% / 溃散 0%）。
-                        //   这是"边打边退"与"掉头就跑"的数值区别；旧实现撤退中火力不打折。
                         const retreatFireMul = isRetreating
                             ? retreatParams(((fleet as any)._retreatTier ?? 'withdraw') as RetreatTier).fireMul
                             : 1.0;
-                        // ══ [v33] 四项新增乘区：**先合并再钳制** ══════════════════════════════════
-                        // 为什么合并钳制：既有 9 个乘区各已 playtest，而新加的 4 项若各自独立乘下去，
-                        // 理论上限会被推到 5× 以上（单看每项都"温和"，但乘区是相乘的）——
-                        // 这是"某一帧出现秒杀级伤害"的典型成因（docs/design/loch-web-plan/02 §6.2）。
-                        const bandNowLocal: RangeBand = (fleet as any)._rangeBand ?? 'mid';
-                        const isStrikeUnit = resolveClassTypeCn(u.classType) === '舰载' || resolveClassTypeCn(u.classType) === '突击';
-                        // P0-2 列位 × 距离带（净增益恒 1.0，只对"能否维持理想交战距"敏感）
-                        const colMul = columnMatrixMul(colProfile, slotIdx, bandNowLocal, isStrikeUnit);
-                        // P1-4.5 舰种偏好距离带（命中 +5% / 未命中 −3%）
-                        const bandMul = shipBandMul(u.classType || '无', bandNowLocal);
-                        // P1-4.3 阵型崩溃 → 攻方火力 −50%
-                        const collapseFireMul = collapseMuls((fleet as any)._formationCollapsed === true).fire;
-                        // P1-4.2 受击方拦截减伤（1/(1+rate)；巡航舰防空最高 ⇒ 打掉防空舰即削弱拦截）
-                        //   ⚠ 走 `interceptRateOf`（250ms TTL 缓存）——直接调 `fleetInterceptRate`
-                        //     会逐发遍历受击方全部单位，是 O(N²)/帧。
-                        // [FIX-⑩] 受击方 = `fireTargetFleet`（本分支已判空），不是 `closestEnemyFleet`：
-                        //   return_fire 时受击的是**攻击者**，与"最近敌"可能不是同一支舰队。
-                        const interceptMul = interceptDamageMul(this.interceptRateOf(fireTargetFleet));
-                        const v33Combo = Math.max(TACTICAL_COMBO_CLAMP.MIN, Math.min(TACTICAL_COMBO_CLAMP.MAX,
-                            colMul * bandMul * collapseFireMul * interceptMul));
-                        // [FIX-⑩] 阵型互克乘区同样按**实际命中目标**现算（见本帧上方 [FIX-⑩] 说明）。
-                        const _dmgMul = formationCounterMul(fleet.formation, fireTargetFleet.formation);
+                        const empMul = getEmpoweredDmgMul(this.telegraphState, String(fleet.id), this.time.now);
+                        const playerUltDmgMul = (_isPlayerPrimary && isUltimateActive(this.playerTactical, this.time.now)) ? 1.40 : 1.0;
+                        const enemyEcmDebuff = (myFac.team !== 1 && isOrderActive(this.playerTactical, 'ecm_burst', this.time.now)) ? 0.55 : 1.0;
+                        let ambushMul = 1.0;
+                        if ((fleet as any).ambushReady) {
+                            (fleet as any).ambushReady = false;
+                            ambushMul = 1.30;
+                        }
 
-                        let finalDmg = Math.max(1, baseDmg * _dmgMul * backstabMulti * attackerOrientMul * cpDmgMult * cpMoraleMult * adversityMult * finalMult * moraleDmgMult * retreatFireMul * v33Combo);
-                        // 战损保底：最低造成目标 1% 最大舰数的破甲伤害
-                        const minDmg = Math.max(1, Math.floor(targetShip.maxHp * 0.01));
-                        finalDmg = Math.max(finalDmg, minDmg);
+                        // ── Phase 1：5 大显性核心乘区伤害结算（DamageModelV2）──
+                        const terrainDodge = this.getTerrainDodgeMul(fireTargetFleet.x, fireTargetFleet.y);
+                        const interceptMul = interceptDamageMul(this.interceptRateOf(fireTargetFleet));
+                        const dmgRes = computeDamageV2({
+                            baseAtk: baseAtkWithSkill,
+                            targetDef: targetDefWithSkill,
+                            attackerFormation: fleet.formation || 'wedge',
+                            defenderFormation: fireTargetFleet.formation || 'wedge',
+                            hitSide,
+                            broadside: isBroadside,
+                            targetVulnerable: isFleetVulnerable(this.telegraphState, String(fireTargetFleet.id), this.time.now),
+                            attackerSalvoOrFlankBoost: _isPlayerPrimary && isOrderActive(this.playerTactical, 'salvo', this.time.now),
+                            extraBurstMul: cpDmgMult * retreatFireMul * empMul * playerUltDmgMul * ambushMul * enemyEcmDebuff,
+                            attackerMorale: Math.min(100, flMorale1 + cpMorale + atkSkillMods.moraleAura),
+                            attackerSupply: u.supply,
+                            defenderCollapsed: (fireTargetFleet as any)._formationCollapsed === true,
+                            defenderReforming: (fireTargetFleet as any)._reformActive === true,
+                            terrainMul: terrainDodge > 0 ? (1 / terrainDodge) : 1.0,
+                            incomingMul: interceptMul,
+                        });
+
+                        let finalDmg = Math.max(dmgRes.damage, Math.max(1, Math.floor(targetShip.maxHp * 0.01)));
+                        if (_isPlayerPrimary) {
+                            if (dmgRes.totalMul > this.playerTactical.stats.peakDamageMul) {
+                                this.playerTactical.stats.peakDamageMul = dmgRes.totalMul;
+                            }
+                            // 手操克制/侧击/破防额外积攒气势值
+                            if (dmgRes.mCounter > 1.2 || dmgRes.mFacing > 1.25 || dmgRes.mFormation > 1.2) {
+                                addMomentum(this.playerTactical, 1.2, !this.playerTactical.autoDelegate);
+                            }
+                        }
+                        if (dmgRes.callout && Math.random() < 0.28) {
+                            const critText = this.add.text(targetShip.sprite.x, targetShip.sprite.y - 16, dmgRes.callout, {
+                                fontSize: '11px', color: dmgRes.calloutColor, fontStyle: 'bold',
+                            }).setOrigin(0.5).setDepth(50);
+                            this.tweens.add({ targets: critText, y: targetShip.sprite.y - 34, alpha: 0, duration: 900 / Math.max(0.25, dt), onComplete: () => critText.destroy() });
+                        }
 
                         // ── 指挥点修正：受击方护盾减伤 + reflect 反弹 ──
                         // 受击舰队有活跃 shield 效果（紧急抢修/紧急回避等）或处于驻守姿态 → 减伤；
@@ -10062,7 +9420,7 @@ export class BattleScene extends Phaser.Scene {
                             (targetShip as any)._lastAttackerUid = shipUidOf(u);
                             (targetShip as any)._lastAttackerAt = this.time.now;
                             // 伤害数字
-                            const isCrit = backstabMulti > 1.2;
+                            const isCrit = dmgRes.totalMul >= 1.35;
                             this.spawnDamageNumber(targetShip.sprite.x, targetShip.sprite.y, finalDmg, isCrit, hitSide === 'rear');
                             // [FIX-1 · #73] 删除原「受击后坐力」对 closestEnemyFleet.x/y 的直写（旧 W2）：
                             //   它是「位置瞬移」而非速度/冲量（不乘 dt、无衰减、无上限、逐发线性累加，
@@ -11055,6 +10413,218 @@ export class BattleScene extends Phaser.Scene {
         return sum / alive.length;
     }
 
+    // ════════════════════════════════════════════════════════════════════════
+    // Phase 1：旗舰提督强博弈控制器（薄胶水，状态全部归口 battle/* 纯模块）
+    // ════════════════════════════════════════════════════════════════════════
+
+    private getPlayerPrimaryFleet(): any | null {
+        const pFac = this.store.factions.find((f: any) => f.type === 'player');
+        if (!pFac) return null;
+        return this.globalFleets.find(fl => fl.factionId === pFac.id && hasCombatUnits(fl)) || null;
+    }
+
+    private isPlayerFormationLockedFor(fleet: any): boolean {
+        const pFleet = this.getPlayerPrimaryFleet();
+        return !!(pFleet && fleet && pFleet.id === fleet.id && isFormationLocked(this.playerTactical, this.time.now));
+    }
+
+    private pushTacticalCallout(text: string, color = '#38bdf8') {
+        this._tacticalCallout = { text, color, ts: Date.now() };
+    }
+
+    private getUltimateNameForAdmiral(admiralId: number): string {
+        const map: Record<number, string> = {
+            81: '黄金狮子的咆哮',
+            156: '魔术师的反击',
+            15: '红发的守护',
+            80: '疾风之狼',
+            136: '老将的坚壁',
+            98: '双璧的猛袭',
+        };
+        return map[admiralId] || '旗舰决战指令';
+    }
+
+    private handleManualFormation(formation: FormationType) {
+        if (this.deployPhase || this.store.gameOver) return;
+        const pFleet = this.getPlayerPrimaryFleet();
+        if (!pFleet) return;
+        const res = requestManualFormation(this.playerTactical, formation, this.time.now, pFleet.formation);
+        if (!res.ok) {
+            this.pushTacticalCallout(res.reason || '变阵整备中', '#94a3b8');
+            return;
+        }
+        pFleet.formation = formation;
+        dismissSlowMo(this.telegraphState);
+        const cnt = checkTelegraphCounter(this.telegraphState, this.time.now, { kind: 'formation', formation });
+        if (cnt.countered && cnt.spec) {
+            this.playerTactical.stats.countersTriggered += 1;
+            addMomentum(this.playerTactical, cnt.spec.counterMomentum, true);
+            this.pushTacticalCallout(`破招！${cnt.reason}（敌破防 +气势${cnt.spec.counterMomentum}）`, '#38bdf8');
+            (this.store as any).addBattleLog?.({ text: `⚡ 破招成功！${cnt.reason}，${cnt.fleetName}陷入破防！`, type: 'battle' });
+        } else {
+            this.pushTacticalCallout(`手动变阵：${this.getFormationCnName(formation)}（锁定20s）`, '#4ade80');
+        }
+    }
+
+    private handleTacticalOrder(orderId: TacticalOrderId) {
+        if (this.deployPhase || this.store.gameOver || !this.cpState) return;
+        const pFleet = this.getPlayerPrimaryFleet();
+        if (!pFleet) return;
+        const res = castTacticalOrder(this.playerTactical, orderId, this.time.now, this.cpState.currentCP);
+        if (!res.ok) {
+            this.pushTacticalCallout(res.reason || '无法施放', '#f59e0b');
+            return;
+        }
+        this.cpState.currentCP = Math.max(0, this.cpState.currentCP - res.cpCost);
+        dismissSlowMo(this.telegraphState);
+        const spec = TACTICAL_ORDER_SPECS[orderId];
+        const cnt = checkTelegraphCounter(this.telegraphState, this.time.now, { kind: 'order', orderId });
+        if (cnt.countered && cnt.spec) {
+            this.playerTactical.stats.countersTriggered += 1;
+            addMomentum(this.playerTactical, cnt.spec.counterMomentum, true);
+            this.pushTacticalCallout(`破招！${cnt.reason}（敌破防 +气势${cnt.spec.counterMomentum}）`, '#38bdf8');
+            (this.store as any).addBattleLog?.({ text: `⚡ 破招成功！${cnt.reason}，${cnt.fleetName}陷入破防！`, type: 'battle' });
+        } else {
+            this.pushTacticalCallout(`指令生效：${spec.name}`, '#fbbf24');
+        }
+        if (orderId === 'ecm_burst') {
+            pFleet.morale = Math.min(100, (pFleet.morale ?? 100) + 6);
+        }
+    }
+
+    private handleMomentumUltimate() {
+        if (this.deployPhase || this.store.gameOver) return;
+        const pFleet = this.getPlayerPrimaryFleet();
+        if (!pFleet) return;
+        const res = castMomentumUltimate(this.playerTactical, this.time.now, 10000);
+        if (!res.ok) {
+            this.pushTacticalCallout(res.reason || '气势不足', '#f472b6');
+            return;
+        }
+        const pFac = this.factionMap.get(pFleet.factionId);
+        const admId = Number(pFac?.admiralId ?? -1);
+        const ultName = this.getUltimateNameForAdmiral(admId);
+        dismissSlowMo(this.telegraphState);
+        // 施放名将大招立即打断敌方正在蓄力的前摇并令敌方破防 6s
+        if (this.telegraphState.active && !this.telegraphState.active.resolved) {
+            this.telegraphState.active.resolved = true;
+            this.telegraphState.active.countered = true;
+            this.telegraphState.vulnerableUntil[this.telegraphState.active.fleetId] = this.time.now + 6000;
+        }
+        // 名将专属附加效果（全员实装）
+        if (admId === 81) {
+            this.globalFleets.forEach(fl => {
+                const f = this.factionMap.get(fl.factionId);
+                if (f && f.team !== pFac?.team) fl.morale = Math.max(0, (fl.morale ?? 100) - 20);
+            });
+        } else if (admId === 156) {
+            this.globalFleets.forEach(fl => {
+                const f = this.factionMap.get(fl.factionId);
+                if (f && f.team === pFac?.team) fl.morale = Math.min(100, (fl.morale ?? 100) + 30);
+            });
+        } else if (admId === 136) {
+            pFleet.stance = 'defend';
+            (pFleet as any)._formationCollapsed = false;
+        }
+        this.pushTacticalCallout(`★ 名将大招：${ultName}！`, '#fbbf24');
+        (this.store as any).addBattleLog?.({ text: `★ ${this.fleetDisplayName(pFleet)} 发动绝技【${ultName}】！`, type: 'battle' });
+    }
+
+    private tryTriggerEnemyTelegraph(nowMs: number, realNowMs: number) {
+        const pFleet = this.getPlayerPrimaryFleet();
+        if (!pFleet) return;
+        const pFac = this.factionMap.get(pFleet.factionId);
+        if (!pFac) return;
+        let bestEnemy: any = null;
+        let bestDist = Infinity;
+        for (const fl of this.globalFleets) {
+            if (!hasCombatUnits(fl)) continue;
+            const f = this.factionMap.get(fl.factionId);
+            if (!f || f.team === pFac.team) continue;
+            const d = Phaser.Math.Distance.Between(pFleet.x, pFleet.y, fl.x, fl.y);
+            if (d < bestDist) { bestDist = d; bestEnemy = fl; }
+        }
+        if (!bestEnemy) return;
+        const eFac = this.factionMap.get(bestEnemy.factionId);
+        const curHp = bestEnemy.units.reduce((s: number, u: any) => s + Math.max(0, u.hp || 0), 0);
+        const maxHp = Math.max(1, bestEnemy.units.reduce((s: number, u: any) => s + Math.max(1, u.maxHp || 1), 0));
+        const hasCarrier = bestEnemy.units.some((u: any) => resolveClassTypeCn(u.classType) === '空母');
+        const hasSupply = bestEnemy.units.some((u: any) => resolveClassTypeCn(u.classType) === '补给');
+        const aggr = Math.min(1, Math.max(0.2, ((eFac?.admiralStats?.attack || 60) + (eFac?.admiralStats?.mobility || 60)) / 180));
+        tryStartTelegraph(
+            this.telegraphState,
+            {
+                fleetId: String(bestEnemy.id),
+                fleetName: this.fleetDisplayName(bestEnemy),
+                distToPlayer: bestDist,
+                hasCarrier,
+                hasSupplyShip: hasSupply,
+                hpRatio: curHp / maxHp,
+                aggression: aggr,
+            },
+            nowMs,
+            realNowMs,
+            this.playerTactical.smartSlowMoEnabled,
+        );
+    }
+
+    private syncTacticalHud(nowMs: number) {
+        if (nowMs - this._lastTacticalHudSyncAt < 80) return;
+        this._lastTacticalHudSyncAt = nowMs;
+        const pFleet = this.getPlayerPrimaryFleet();
+        const active = !this.deployPhase && !this.store.gameOver && !!pFleet;
+        const hud = commandBridge.tacticalHud;
+        hud.active = active;
+        if (!active || !pFleet) return;
+
+        const pFac = this.factionMap.get(pFleet.factionId);
+        const cpNow = this.cpState?.currentCP ?? 0;
+        hud.formation = (pFleet.formation || 'wedge') as FormationType;
+        hud.formationLockedSec = isFormationLocked(this.playerTactical, nowMs)
+            ? Math.max(0, (this.playerTactical.formationLockUntil - nowMs) / 1000)
+            : 0;
+        hud.formationCooldownSec = Math.max(0, (this.playerTactical.lastManualFormationAt + 8000 - nowMs) / 1000);
+        hud.autoDelegate = this.playerTactical.autoDelegate;
+        hud.smartSlowMoEnabled = this.playerTactical.smartSlowMoEnabled;
+        hud.slowMoActive = this.telegraphState.slowMoActive;
+        hud.momentum = this.playerTactical.momentum;
+        hud.ultimateName = this.getUltimateNameForAdmiral(Number(pFac?.admiralId ?? -1));
+        hud.ultimateReady = this.playerTactical.momentum >= 100;
+        hud.ultimateActiveSec = Math.max(0, (this.playerTactical.ultimateActiveUntil - nowMs) / 1000);
+        hud.orders = (['salvo', 'hard_turn', 'fighter_sortie', 'ecm_burst'] as TacticalOrderId[]).map((id) => {
+            const sp = TACTICAL_ORDER_SPECS[id];
+            const cdSec = Math.max(0, ((this.playerTactical.orderCooldownUntil[id] || 0) - nowMs) / 1000);
+            const actSec = Math.max(0, ((this.playerTactical.orderActiveUntil[id] || 0) - nowMs) / 1000);
+            return {
+                id,
+                hotkey: sp.hotkey,
+                name: sp.name,
+                shortDesc: sp.shortDesc,
+                cpCost: sp.cpCost,
+                cooldownSec: cdSec,
+                activeSec: actSec,
+                canCast: cdSec <= 0 && cpNow >= sp.cpCost,
+            };
+        });
+
+        const tele = this.telegraphState.active;
+        if (tele && !tele.resolved) {
+            const sp = TELEGRAPH_SPECS[tele.type];
+            const remain = Math.max(0, (tele.executeAt - nowMs) / 1000);
+            const progress = Math.min(1, Math.max(0, (nowMs - tele.startedAt) / Math.max(1, sp.windupMs)));
+            hud.telegraph = {
+                fleetName: tele.fleetName,
+                name: sp.name,
+                counterHint: sp.counterHint,
+                remainSec: remain,
+                progress,
+            };
+        } else {
+            hud.telegraph = null;
+        }
+        hud.lastCallout = this._tacticalCallout;
+    }
+
     private checkGameEnd() {
         if (this.store.gameOver) return;
 
@@ -11074,7 +10644,10 @@ export class BattleScene extends Phaser.Scene {
         // 【待改6】胜负按 team 判定（多提督同队时 factionId 计数永不 ≤1，旧判定会漏结束）
         const battleOver = aliveTeams.size <= 1;
         // [W2] 结算静默：胜负既定 ⇒ 停止侦察放飞/通知/电子假目标（beginBattleResolution 幂等）
-        if (battleOver) this.beginBattleResolution();
+        if (battleOver) {
+            commandBridge.tacticalHud.active = false;
+            this.beginBattleResolution();
+        }
 
         const state = (this.store as any).tacticalState;
         const isCampaign = state && state.mode === 'campaign';

@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import { ref, watch } from 'vue';
 import type { FactionSchemeKey } from '../config/factionThemes';
 import { DEFAULT_UI_FONT_ID, findFont } from '../services/fontManager';
+import { updateBrainConfig } from '../game/brainV2';
 
 export const useSettingsStore = defineStore('settings', () => {
   // ===== 音频 =====
@@ -49,6 +50,8 @@ export const useSettingsStore = defineStore('settings', () => {
    * 存量存档经 settingsVersion 迁移也会被置为 true（见 load()：ver<2 强制 true）。
    */
   const battle3dPerfGuard = ref(true);
+  /** 3D 战场舰船航迹线显示模式：subtle=极淡优雅轨迹（默认开启）/ bright=高亮调试轨迹 / off=关闭 */
+  const tacticalTrailMode = ref<'subtle' | 'bright' | 'off'>('subtle');
   /** 3D 战场显示帧率：开启时在 3D 容器一角显示极简实时 FPS，用于对比调档前后。默认关。 */
   const battle3dShowFps = ref(false);
   /**
@@ -69,10 +72,35 @@ export const useSettingsStore = defineStore('settings', () => {
   // ===== 势力配色方案 =====
   const factionColorScheme = ref<FactionSchemeKey>('default');
 
-  // ===== API 设置 =====
+  // ===== 外部 AI 大脑热插拔（五大职责域独立开关，兼容本机 Ollama / DeepSeek / OpenAI） =====
+  const aiEnabled = ref(false);
   const apiKey = ref('');
-  const apiModel = ref('gpt-4o');
-  const apiUrl = ref('https://api.openai.com/v1');
+  const apiModel = ref('qwen2.5:14b');
+  const apiUrl = ref('http://127.0.0.1:11434/v1');
+  const aiTimeoutMs = ref(4500);
+  const aiDomainStrategy = ref(true);
+  const aiDomainTactical = ref(true);
+  const aiDomainDialogue = ref(true);
+  const aiDomainPlanetEvent = ref(true);
+  const aiDomainHistorian = ref(true);
+
+  const syncBrainRuntime = () => {
+    updateBrainConfig({
+      enabled: aiEnabled.value,
+      baseUrl: apiUrl.value,
+      apiKey: apiKey.value,
+      model: apiModel.value,
+      timeoutMs: aiTimeoutMs.value,
+      domains: {
+        strategicAndTactical: aiDomainStrategy.value || aiDomainTactical.value,
+        supremeStrategy: aiDomainStrategy.value,
+        tacticalCommander: aiDomainTactical.value,
+        dialogueAndCouncil: aiDomainDialogue.value,
+        planetEventDirector: aiDomainPlanetEvent.value,
+        warHistorian: aiDomainHistorian.value,
+      },
+    });
+  };
 
   // ===== 持久化 =====
   const STORAGE_KEY = 'logh_settings';
@@ -100,6 +128,9 @@ export const useSettingsStore = defineStore('settings', () => {
           : 'high';
         battle3dPerfGuard.value = ver < 2 ? true : (data.battle3dPerfGuard ?? true);
         battle3dShowFps.value = data.battle3dShowFps ?? false;
+        tacticalTrailMode.value = (data.tacticalTrailMode === 'subtle' || data.tacticalTrailMode === 'bright' || data.tacticalTrailMode === 'off')
+          ? data.tacticalTrailMode
+          : 'subtle';
         // [v4] 开场动画形式：白名单校验，非法/缺失（ver<3 存量档）一律回落 'door'（默认传送门）
         entryFxStyle.value = (data.entryFxStyle === 'door' || data.entryFxStyle === 'sphere' || data.entryFxStyle === 'off')
           ? data.entryFxStyle
@@ -109,9 +140,18 @@ export const useSettingsStore = defineStore('settings', () => {
         starmapDisplayMode.value = (data.starmapDisplayMode === 'universe' || data.starmapDisplayMode === 'holo')
           ? data.starmapDisplayMode
           : 'universe';
+        aiEnabled.value = Boolean(data.aiEnabled ?? false);
         apiKey.value = data.apiKey ?? '';
-        apiModel.value = data.apiModel ?? 'gpt-4o';
-        apiUrl.value = data.apiUrl ?? 'https://api.openai.com/v1';
+        apiModel.value = data.apiModel ?? 'qwen2.5:14b';
+        apiUrl.value = data.apiUrl ?? 'http://127.0.0.1:11434/v1';
+        aiTimeoutMs.value = Number.isFinite(Number(data.aiTimeoutMs))
+          ? Math.max(1500, Math.min(15000, Number(data.aiTimeoutMs)))
+          : 4500;
+        aiDomainStrategy.value = data.aiDomainStrategy ?? (data.aiDomainTactical ?? true);
+        aiDomainTactical.value = data.aiDomainTactical ?? true;
+        aiDomainDialogue.value = data.aiDomainDialogue ?? true;
+        aiDomainPlanetEvent.value = data.aiDomainPlanetEvent ?? true;
+        aiDomainHistorian.value = data.aiDomainHistorian ?? true;
         briefingDisabled.value = data.briefingDisabled ?? false;
         uiScale.value = data.uiScale ?? 100;
         // [v66] 字体：值非法（用户删了字体文件 / 手改存档）一律回落默认，不静默用错字体。
@@ -147,12 +187,20 @@ export const useSettingsStore = defineStore('settings', () => {
         battle3dQuality: battle3dQuality.value,
         battle3dPerfGuard: battle3dPerfGuard.value,
         battle3dShowFps: battle3dShowFps.value,
+        tacticalTrailMode: tacticalTrailMode.value,
         entryFxStyle: entryFxStyle.value,
         factionColorScheme: factionColorScheme.value,
         starmapDisplayMode: starmapDisplayMode.value,
+        aiEnabled: aiEnabled.value,
         apiKey: apiKey.value,
         apiModel: apiModel.value,
         apiUrl: apiUrl.value,
+        aiTimeoutMs: aiTimeoutMs.value,
+        aiDomainStrategy: aiDomainStrategy.value,
+        aiDomainTactical: aiDomainTactical.value,
+        aiDomainDialogue: aiDomainDialogue.value,
+        aiDomainPlanetEvent: aiDomainPlanetEvent.value,
+        aiDomainHistorian: aiDomainHistorian.value,
         briefingDisabled: briefingDisabled.value,
         uiScale: uiScale.value,
         uiFont: uiFont.value,
@@ -161,11 +209,21 @@ export const useSettingsStore = defineStore('settings', () => {
     } catch { /* ignore */ }
   };
 
-  // 自动持久化
-  watch([musicVolume, sfxVolume, musicEnabled, sfxEnabled, musicTrack, factionColorScheme, starmapDisplayMode, briefingDisabled, uiScale, uiFont, fontScale, apiKey, apiModel, apiUrl, showSupplyChain, shipModelDetail, battle3dQuality, battle3dPerfGuard, battle3dShowFps, entryFxStyle], save, { deep: true });
+  // 自动持久化 & 实时同步 M5 LLMBrain 配置
+  watch([
+    musicVolume, sfxVolume, musicEnabled, sfxEnabled, musicTrack, factionColorScheme,
+    starmapDisplayMode, briefingDisabled, uiScale, uiFont, fontScale,
+    aiEnabled, apiKey, apiModel, apiUrl, aiTimeoutMs,
+    aiDomainStrategy, aiDomainTactical, aiDomainDialogue, aiDomainPlanetEvent, aiDomainHistorian,
+    showSupplyChain, shipModelDetail, battle3dQuality, battle3dPerfGuard, battle3dShowFps, tacticalTrailMode, entryFxStyle,
+  ], () => {
+    save();
+    syncBrainRuntime();
+  }, { deep: true });
 
   // 初始化加载
   load();
+  syncBrainRuntime();
 
   const resetDefaults = () => {
     musicVolume.value = 80;
@@ -178,12 +236,21 @@ export const useSettingsStore = defineStore('settings', () => {
     battle3dQuality.value = 'high';
     battle3dPerfGuard.value = true;   // [v12.1 C3] 与默认值一致（帧率保护默认开）
     battle3dShowFps.value = false;
+    tacticalTrailMode.value = 'subtle';
     entryFxStyle.value = 'door';      // [v4] 恢复默认：传送门开场动画
     factionColorScheme.value = 'default';
     starmapDisplayMode.value = 'universe';
+    aiEnabled.value = false;
     apiKey.value = '';
-    apiModel.value = 'gpt-4o';
-    apiUrl.value = 'https://api.openai.com/v1';
+    apiModel.value = 'qwen2.5:14b';
+    apiUrl.value = 'http://127.0.0.1:11434/v1';
+    aiTimeoutMs.value = 4500;
+    aiDomainStrategy.value = true;
+    aiDomainTactical.value = true;
+    aiDomainDialogue.value = true;
+    aiDomainPlanetEvent.value = true;
+    aiDomainHistorian.value = true;
+    syncBrainRuntime();
     briefingDisabled.value = false;
     uiScale.value = 100;
     uiFont.value = DEFAULT_UI_FONT_ID;
@@ -203,6 +270,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const getBattle3dQualityValue = (): 'high' | 'medium' | 'low' => battle3dQuality.value;
   const getBattle3dPerfGuardValue = (): boolean => battle3dPerfGuard.value;
   const getBattle3dShowFpsValue = (): boolean => battle3dShowFps.value;
+  const getTacticalTrailModeValue = (): 'subtle' | 'bright' | 'off' => tacticalTrailMode.value;
   /** [v4] 开场动画形式 —— 同样用函数 getter 透传正确类型（理由见 getShipModelDetailValue）。 */
   const getEntryFxStyleValue = (): 'door' | 'sphere' | 'off' => entryFxStyle.value;
 
@@ -214,14 +282,18 @@ export const useSettingsStore = defineStore('settings', () => {
     battle3dQuality,
     battle3dPerfGuard,
     battle3dShowFps,
+    tacticalTrailMode,
     entryFxStyle,
     getBattle3dQualityValue,
     getBattle3dPerfGuardValue,
     getBattle3dShowFpsValue,
+    getTacticalTrailModeValue,
     getEntryFxStyleValue,
     factionColorScheme,
     starmapDisplayMode,
-    apiKey, apiModel, apiUrl,
+    aiEnabled, apiKey, apiModel, apiUrl, aiTimeoutMs,
+    aiDomainStrategy, aiDomainTactical, aiDomainDialogue, aiDomainPlanetEvent, aiDomainHistorian,
+    syncBrainRuntime,
     briefingDisabled, uiScale, uiFont, fontScale,
     load, save, resetDefaults,
   };
