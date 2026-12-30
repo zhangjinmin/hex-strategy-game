@@ -264,6 +264,17 @@ export interface PendingEncounterV2 {
   hasFortress: boolean;
   fortressOwner: StrategicOwner;
   triggeredDateLabel: string;
+  /** frontline_mandatory = 玩家本人/直辖/随军舰队正身处交战星域（强制参战）；supreme_remote = T4 最高统帅在后方远程裁决 */
+  involvement: 'frontline_mandatory' | 'supreme_remote';
+  /** 玩家所在参战舰队名称与身份描述 */
+  playerFleetLabel?: string;
+  /** 玩家当前是否具备撤退决定权且存在安全撤退航路 */
+  canRetreat: boolean;
+  retreatTargetNodeId?: number;
+  retreatTargetNodeName?: string;
+  retreatBlockedReason?: string;
+  /** 是否允许先关闭弹窗回到星图检视（仅限月度阶段开局预检；点击推进实时推演或行军接敌时不可暂缓！） */
+  canDeferToMap: boolean;
 }
 
 export interface FezzanDiplomacyV2 {

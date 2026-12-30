@@ -3,11 +3,16 @@
     class="ha-wrap"
     :class="[
       faction,
-      { collapsed, orbit: viewMode === 'orbit', urgent: currentItem?.level === 'alert' },
+      {
+        collapsed,
+        orbit: viewMode === 'orbit',
+        urgent: currentItem?.level === 'alert',
+        mode2d: isShenshen2D,
+      },
     ]"
     data-holo-adjutant
   >
-    <!-- 收起态：紧凑全息通讯信标（有紧急战报/未办政务时呼吸提醒） -->
+    <!-- 收起态：极简全息通讯信标 -->
     <button
       v-if="collapsed"
       type="button"
@@ -16,85 +21,244 @@
       @click="expandWidget"
     >
       <span class="ha-pulse-dot" :class="{ alert: alertCount > 0 }"></span>
-      <span class="ha-pill-title">📡 全息副官 · {{ activePresetLabel }}</span>
+      <span class="ha-pill-title">{{ isShenshen2D ? '🐟 深深' : '📡 ' + activeShortName }}</span>
       <span v-if="briefingItems.length > 0" class="ha-pill-badge" :class="{ alert: alertCount > 0 }">
-        {{ briefingItems.length }} 项通报
+        {{ briefingItems.length }}
       </span>
     </button>
 
-    <!-- 展开态：左侧 3D 透明底部投影全息副官 + 右侧可交互战情通报卡 -->
-    <div v-else class="ha-panel">
-      <!-- 左侧 3D 全息投影区（底部投影仪 + 渐变皮肤全息人物 + 体积光锥 + 鼠标360°拖拽） -->
-      <div class="ha-stage-box">
-        <div ref="stageRef" class="ha-stage-canvas" data-holo-canvas></div>
-        <button
-          type="button"
-          class="ha-stage-tag"
-          data-holo-cycle-pose
-          title="点击切换下一个真人动捕站姿（平时也会自动平滑轮播）"
-          @click="cyclePose"
+    <!-- 展开态：无边框悬浮角色（左） + 紧凑自适应战情气泡卡（右） -->
+    <div v-else class="ha-floating-dock">
+      <!-- 左侧：无边框透明悬浮舞台（2D 深深 106段透明WebM / 3D 透明全息投影） -->
+      <div
+        class="ha-char-stage"
+        :class="{ 'is-3d': !isShenshen2D, poking: pokeBounce }"
+        @mouseenter="stageHovered = true"
+        @mouseleave="stageHovered = false"
+      >
+        <!-- 2D 深深：双 <video> 无缝淡入切换透明通道 WebM 桌宠 -->
+        <div
+          v-if="isShenshen2D"
+          class="ha-shenshen-box"
+          data-holo-shenshen
+          title="点击戳戳深深触发随机回应（共 106 段透明动画，自动随战局切换）"
+          @click="onPokeShenshen"
         >
-          <span class="ha-dot" :class="currentMood"></span>
-          <span>{{ moodBadgeText }}</span>
-          <span class="ha-tag-cycle">↻</span>
-        </button>
-        <div class="ha-stage-tools">
-          <button
-            type="button"
-            class="ha-mini-tool"
-            :class="{ active: visualStyle === 'gradual' }"
-            title="切换「脚部虚化→面部高清皮肤渐变全息」与「纯科幻条纹全息」"
-            data-holo-style-toggle
-            @click="toggleVisualStyle"
-          >
-            {{ visualStyle === 'gradual' ? '渐变皮肤' : '纯全息' }}
-          </button>
-          <button
-            type="button"
-            class="ha-mini-tool"
-            :class="{ active: camFraming === 'portrait' }"
-            title="切换全身投影与半身面部特写"
-            data-holo-framing-toggle
-            @click="toggleFraming"
-          >
-            {{ camFraming === 'portrait' ? '全身' : '特写' }}
-          </button>
-          <button
-            type="button"
-            class="ha-mini-tool"
-            title="重新播放底部全息扫描投影入场"
-            data-holo-rebeam
-            @click="triggerRebeam"
-          >
-            ⚡
-          </button>
+          <div class="ha-floor-glow" :class="currentMood"></div>
+          <video
+            ref="videoRef0"
+            class="ha-shenshen-video"
+            :class="{ active: activeVideoSlot === 0 }"
+            :src="videoSlots[0].src"
+            :loop="videoSlots[0].loop"
+            autoplay
+            muted
+            playsinline
+            @ended="onVideoEnded(0)"
+          ></video>
+          <video
+            ref="videoRef1"
+            class="ha-shenshen-video"
+            :class="{ active: activeVideoSlot === 1 }"
+            :src="videoSlots[1].src"
+            :loop="videoSlots[1].loop"
+            autoplay
+            muted
+            playsinline
+            @ended="onVideoEnded(1)"
+          ></video>
+          <transition name="ha-fade">
+            <div v-if="showClipBadge" class="ha-clip-pill" data-holo-clip-badge>
+              <span class="ha-dot" :class="currentMood"></span>
+              <span>{{ activeShenshenClip.label }}</span>
+            </div>
+          </transition>
+        </div>
+
+        <!-- 3D 全息副官：透明底直浮星海（无黑色方框墙，支持360°拖拽） -->
+        <div v-else class="ha-3d-box">
+          <div ref="stageRef" class="ha-stage-canvas" data-holo-canvas></div>
+          <transition name="ha-fade">
+            <button
+              v-if="stageHovered"
+              type="button"
+              class="ha-clip-pill interactive"
+              data-holo-cycle-pose
+              title="点击切换下一个 3D 动作"
+              @click="cyclePose"
+            >
+              <span class="ha-dot" :class="currentMood"></span>
+              <span>{{ moodBadgeText }} ↻</span>
+            </button>
+          </transition>
         </div>
       </div>
 
-      <!-- 右侧副官简报与控制区 -->
-      <div class="ha-info-box">
-        <header class="ha-head">
-          <div class="ha-head-l">
-            <span class="ha-kicker">HOLO-ADJUTANT · 全息通讯官</span>
-            <strong class="ha-name">{{ adjutantDisplayName }}</strong>
-          </div>
-          <div class="ha-head-r">
-            <span class="ha-counter">{{ activeIdx + 1 }}/{{ Math.max(1, briefingItems.length) }}</span>
-            <button type="button" class="ha-icon-btn" title="切换下一条简报" @click="nextBriefing">›</button>
-            <button type="button" class="ha-icon-btn" title="收起全息投影" data-holo-collapse @click="collapsed = true">─</button>
-          </div>
-        </header>
+      <!-- 右侧：紧凑自适应战情气泡卡（紧贴内容，零留白废区） -->
+      <div class="ha-bubble-col">
+        <!-- 向上弹出的轻量设置与动作点播抽屉（平时隐藏，点击 ⚙ 打开） -->
+        <transition name="ha-pop">
+          <div v-if="settingsOpen" class="ha-drawer" data-holo-drawer>
+            <div class="ha-drawer-head">
+              <strong>{{ isShenshen2D ? '🐟 深深 · 106段透明动画控台' : '📡 3D 全息副官控台' }}</strong>
+              <button type="button" class="ha-icon-btn" @click="settingsOpen = false">✕</button>
+            </div>
 
-        <!-- 当前主通报内容卡 -->
-        <div class="ha-msg-card" :class="currentItem?.level || 'info'">
-          <div class="ha-msg-top">
-            <span class="ha-lvl-tag" :class="currentItem?.level || 'info'">{{ currentItem?.tag || '日常值守' }}</span>
-            <span class="ha-msg-time">{{ dateLabel }}</span>
+            <!-- 形象切换：2D 深深 + 所有 3D 全息形象 -->
+            <label class="ha-drawer-label">副官形象</label>
+            <select
+              v-model="selectedAvatarId"
+              class="ha-select"
+              data-holo-avatar-select
+              title="切换 2D 桌宠深深或 3D 全息副官"
+            >
+              <option value="shenshen_2d">🐟 DeepSeek 桌宠·深深（2D·106动画）</option>
+              <option v-for="p in presets" :key="p.id" :value="p.id">✨ {{ p.label }}</option>
+            </select>
+
+            <!-- 2D 深深专属：8大分类快捷点播 + 全部106段任选 -->
+            <template v-if="isShenshen2D">
+              <div class="ha-drawer-label-row">
+                <span class="ha-drawer-label">场景动画点播</span>
+                <span class="ha-now-playing">播放中：{{ activeShenshenClip.label }}</span>
+              </div>
+              <div class="ha-cat-grid">
+                <button
+                  v-for="cat in SHENSHEN_QUICK_CATS"
+                  :key="cat.tag"
+                  type="button"
+                  class="ha-cat-btn"
+                  :data-shenshen-cat="cat.tag"
+                  @click="triggerShenshenCategory(cat.tag)"
+                >
+                  {{ cat.label }}
+                </button>
+              </div>
+              <label class="ha-drawer-label">全部 106 段动画直选</label>
+              <select
+                class="ha-select"
+                :value="activeShenshenClip.id"
+                data-shenshen-clip-select
+                @change="onSelectSpecificClip"
+              >
+                <option v-for="c in SHENSHEN_CLIPS" :key="c.id" :value="c.id">
+                  {{ c.label }}（{{ c.category }}）
+                </option>
+              </select>
+            </template>
+
+            <!-- 3D 全息专属：动作 / 视觉风格 / 景别 / 光谱 -->
+            <template v-else>
+              <label class="ha-drawer-label">3D 姿态试演</label>
+              <div class="ha-mood-bar">
+                <button
+                  v-for="m in MOOD_BUTTONS"
+                  :key="m.id"
+                  type="button"
+                  class="ha-mood-btn"
+                  :class="{ active: currentMood === m.id }"
+                  :data-holo-mood="m.id"
+                  @click="selectMood(m.id)"
+                >
+                  {{ m.label }}
+                </button>
+              </div>
+              <div class="ha-3d-ctrl-row">
+                <button
+                  type="button"
+                  class="ha-mini-tool"
+                  :class="{ active: visualStyle === 'gradual' }"
+                  data-holo-style-toggle
+                  @click="toggleVisualStyle"
+                >
+                  {{ visualStyle === 'gradual' ? '渐变皮肤' : '纯全息' }}
+                </button>
+                <button
+                  type="button"
+                  class="ha-mini-tool"
+                  :class="{ active: camFraming === 'portrait' }"
+                  data-holo-framing-toggle
+                  @click="toggleFraming"
+                >
+                  {{ camFraming === 'portrait' ? '全身' : '特写' }}
+                </button>
+                <button type="button" class="ha-mini-tool" data-holo-rebeam @click="triggerRebeam">⚡ 重投</button>
+                <div class="ha-theme-dots" title="全息光谱">
+                  <button
+                    type="button"
+                    class="ha-tdot cyan"
+                    :class="{ active: userTheme === 'cyan' }"
+                    @click="setTheme('cyan')"
+                  ></button>
+                  <button
+                    type="button"
+                    class="ha-tdot gold"
+                    :class="{ active: userTheme === 'empire_gold' }"
+                    @click="setTheme('empire_gold')"
+                  ></button>
+                  <button
+                    type="button"
+                    class="ha-tdot emerald"
+                    :class="{ active: userTheme === 'emerald' }"
+                    @click="setTheme('emerald')"
+                  ></button>
+                </div>
+              </div>
+            </template>
           </div>
+        </transition>
+
+        <!-- 主战情气泡卡 -->
+        <div class="ha-bubble" :class="currentItem?.level || 'info'">
+          <header class="ha-head">
+            <div class="ha-head-l">
+              <span class="ha-dot" :class="currentMood"></span>
+              <strong class="ha-name">{{ activeShortName }}</strong>
+              <span class="ha-lvl-tag" :class="currentItem?.level || 'info'">
+                {{ currentItem?.tag || '值守' }}
+              </span>
+            </div>
+            <div class="ha-head-r">
+              <span class="ha-counter">{{ activeIdx + 1 }}/{{ Math.max(1, briefingItems.length) }}</span>
+              <button
+                v-if="briefingItems.length > 1"
+                type="button"
+                class="ha-icon-btn"
+                title="下一条通报"
+                @click="nextBriefing"
+              >
+                ›
+              </button>
+              <button
+                type="button"
+                class="ha-icon-btn"
+                :class="{ active: settingsOpen }"
+                title="切换副官形象与动作点播"
+                data-holo-settings
+                @click="settingsOpen = !settingsOpen"
+              >
+                ⚙
+              </button>
+              <button
+                type="button"
+                class="ha-icon-btn"
+                title="收起副官浮窗"
+                data-holo-collapse
+                @click="collapsed = true"
+              >
+                ─
+              </button>
+            </div>
+          </header>
+
           <div class="ha-msg-title">{{ currentItem?.title || '星域通讯链路畅通' }}</div>
-          <p class="ha-msg-body" data-holo-message>{{ currentItem?.body || '司令官，全军通讯正常，随时待命为您调度情报与政务。' }}</p>
-          <div v-if="currentItem?.actionLabel" class="ha-msg-actions">
+          <p class="ha-msg-body" data-holo-message>
+            {{ currentItem?.body || '司令官，全军通讯正常，随时待命为您调度情报与政务。' }}
+          </p>
+
+          <div v-if="currentItem?.actionLabel || briefingItems.length > 1" class="ha-msg-actions">
             <button
+              v-if="currentItem?.actionLabel"
               type="button"
               class="ha-act-btn"
               :class="currentItem.level"
@@ -108,53 +272,8 @@
               class="ha-act-btn ghost"
               @click="nextBriefing"
             >
-              下条 ({{ briefingItems.length - 1 }})
+              下条
             </button>
-          </div>
-        </div>
-
-        <!-- 动作姿态试演条（实时驱动 3D 骨骼动作与光效） -->
-        <div class="ha-mood-bar">
-          <button
-            v-for="m in MOOD_BUTTONS"
-            :key="m.id"
-            type="button"
-            class="ha-mood-btn"
-            :class="{ active: currentMood === m.id }"
-            :data-holo-mood="m.id"
-            @click="selectMood(m.id)"
-          >
-            {{ m.label }}
-          </button>
-        </div>
-
-        <!-- 底部模型切换 + 光效色系切换（即插即用兼容 GLB/FBX 自定义副官） -->
-        <div class="ha-footer-ctrl">
-          <select v-model="selectedPresetId" class="ha-select" data-holo-avatar-select title="切换 3D 全息副官形象">
-            <option v-for="p in presets" :key="p.id" :value="p.id">{{ p.label }}</option>
-          </select>
-          <div class="ha-theme-dots" title="切换全息投影光谱">
-            <button
-              type="button"
-              class="ha-tdot cyan"
-              :class="{ active: userTheme === 'cyan' }"
-              title="经典科幻冰青"
-              @click="setTheme('cyan')"
-            ></button>
-            <button
-              type="button"
-              class="ha-tdot gold"
-              :class="{ active: userTheme === 'empire_gold' }"
-              title="帝国苍金投影"
-              @click="setTheme('empire_gold')"
-            ></button>
-            <button
-              type="button"
-              class="ha-tdot emerald"
-              :class="{ active: userTheme === 'emerald' }"
-              title="费沙翡翠光谱"
-              @click="setTheme('emerald')"
-            ></button>
           </div>
         </div>
       </div>
@@ -172,6 +291,13 @@ import {
   type HoloColorTheme,
   type HoloVisualStyle,
 } from '../../game/strategicV2/HologramAdjutant3D';
+import {
+  SHENSHEN_CLIPS,
+  getShenshenClipsByTag,
+  getShenshenIdleMain,
+  pickRandomShenshenClip,
+  type ShenshenClip,
+} from '../../game/strategicV2/shenshenCatalog';
 import type { V2Faction } from '../../game/tacticalV2/types';
 
 export interface HoloBriefingItem {
@@ -182,7 +308,7 @@ export interface HoloBriefingItem {
   body: string;
   mood: HoloAdjutantMood;
   actionLabel?: string;
-  actionType?: 'open_incident' | 'open_hq' | 'open_shipyard' | 'open_operations' | 'focus_node' | 'open_directive';
+  actionType?: 'open_incident' | 'open_hq' | 'open_shipyard' | 'open_operations' | 'focus_node' | 'open_directive' | 'open_encounter';
   actionNodeId?: number;
 }
 
@@ -190,6 +316,7 @@ const props = defineProps<{
   faction: V2Faction;
   viewMode: 'galaxy' | 'orbit';
   dateLabel: string;
+  treasury?: number;
   items: HoloBriefingItem[];
   liveDispatchText?: string;
   liveDispatchSeq?: number;
@@ -206,16 +333,16 @@ const MOOD_BUTTONS: ReadonlyArray<{ id: HoloAdjutantMood; label: string }> = [
   { id: 'alert', label: '警报' },
 ];
 
-const presets = listHoloAvatarPresets();
-const selectedPresetId = ref<string>(presets[0]?.id ?? 'deepseek_holo');
-const userTheme = ref<HoloColorTheme>(props.faction === 'empire' ? 'cyan' : 'cyan');
-const visualStyle = ref<HoloVisualStyle>('gradual');
-const camFraming = ref<HoloCameraFraming>('full');
-const collapsed = ref(false);
-const activeIdx = ref(0);
-const currentMood = ref<HoloAdjutantMood>('idle');
-const activeClipName = ref<string>('idle');
-const manualMoodLockUntil = ref(0);
+const SHENSHEN_QUICK_CATS: ReadonlyArray<{ tag: string; label: string }> = [
+  { tag: 'click', label: '🎲 卖萌互动' },
+  { tag: 'report', label: '🫡 礼仪呈报' },
+  { tag: 'talk', label: '💭 思考写码' },
+  { tag: 'alert', label: '⚠️ 慌张警报' },
+  { tag: 'victory', label: '🎉 庆祝跳舞' },
+  { tag: 'treasury', label: '💰 国库反应' },
+  { tag: 'food', label: '🍰 吃货日常' },
+  { tag: 'festival', label: '🏮 节日彩蛋' },
+];
 
 const CLIP_LABELS: Record<string, string> = {
   idle: '优雅待命',
@@ -224,6 +351,41 @@ const CLIP_LABELS: Record<string, string> = {
   alert: '关切警报',
 };
 
+const presets = listHoloAvatarPresets();
+// 默认启用 2D 透明 WebM 桌宠「深深」（106段动画），随时可在 ⚙ 控台切换 3D 全息副官
+const selectedAvatarId = ref<string>('shenshen_2d');
+const isShenshen2D = computed(() => selectedAvatarId.value === 'shenshen_2d');
+
+const userTheme = ref<HoloColorTheme>('cyan');
+const visualStyle = ref<HoloVisualStyle>('gradual');
+const camFraming = ref<HoloCameraFraming>('full');
+const collapsed = ref(false);
+const settingsOpen = ref(false);
+const stageHovered = ref(false);
+const pokeBounce = ref(false);
+const activeIdx = ref(0);
+const currentMood = ref<HoloAdjutantMood>('idle');
+const activeClipName = ref<string>('idle');
+const manualMoodLockUntil = ref(0);
+
+// === 2D 深深双视频槽零闪烁引擎 ===
+const idleMainClip = getShenshenIdleMain();
+const activeShenshenClip = ref<ShenshenClip>(idleMainClip);
+const activeVideoSlot = ref<0 | 1>(0);
+const videoSlots = ref<[ { src: string; loop: boolean }, { src: string; loop: boolean } ]>([
+  { src: idleMainClip.url, loop: true },
+  { src: '', loop: false },
+]);
+const videoRef0 = ref<HTMLVideoElement | null>(null);
+const videoRef1 = ref<HTMLVideoElement | null>(null);
+const clipBadgeTimer = ref<number | null>(null);
+const clipBadgePulse = ref(false);
+let idleVarietyTimer: number | null = null;
+let shenshenSwitchToken = 0;
+
+const showClipBadge = computed(() => stageHovered.value || clipBadgePulse.value);
+
+// === 3D 全息实例 ===
 const stageRef = ref<HTMLDivElement | null>(null);
 let holo3D: HologramAdjutant3D | null = null;
 
@@ -246,46 +408,179 @@ const currentItem = computed<HoloBriefingItem | null>(() => {
 
 const alertCount = computed(() => briefingItems.value.filter((x) => x.level === 'alert').length);
 
-const activePresetLabel = computed(() => {
-  return presets.find((p) => p.id === selectedPresetId.value)?.label ?? 'DeepSeek 蓝鲸娘';
-});
-
-const adjutantDisplayName = computed(() => {
-  if (selectedPresetId.value === 'deepseek_holo') {
-    return props.faction === 'empire' ? '帝国 AI 副官 · DeepSeek 蓝鲸娘' : '同盟 AI 副官 · DeepSeek 蓝鲸娘';
-  }
-  if (selectedPresetId.value === 'frederica_holo') {
-    return props.faction === 'empire' ? '帝国副官 · 菲列特利加（全息）' : '副官 · 菲列特利加·格林希尔';
-  }
-  return activePresetLabel.value;
+const activeShortName = computed(() => {
+  if (isShenshen2D.value) return '深深';
+  if (selectedAvatarId.value === 'deepseek_holo') return '蓝鲸娘';
+  if (selectedAvatarId.value === 'frederica_holo') return '菲列特利加';
+  return presets.find((p) => p.id === selectedAvatarId.value)?.label ?? '副官';
 });
 
 const moodBadgeText = computed(() => {
-  const clipLabel = CLIP_LABELS[activeClipName.value];
-  if (clipLabel) {
-    return clipLabel;
-  }
-  switch (currentMood.value) {
-    case 'alert': return '紧急战备警报';
-    case 'report': return '军情呈报中';
-    case 'talk': return '参谋简报语音';
-    default: return '全息待命监测';
-  }
+  return CLIP_LABELS[activeClipName.value] ?? '全息待命';
 });
 
+function pulseClipBadge(ms = 3000) {
+  clipBadgePulse.value = true;
+  if (clipBadgeTimer.value !== null) window.clearTimeout(clipBadgeTimer.value);
+  clipBadgeTimer.value = window.setTimeout(() => {
+    clipBadgePulse.value = false;
+    clipBadgeTimer.value = null;
+  }, ms);
+}
+
+function clearIdleVarietyTimer() {
+  if (idleVarietyTimer !== null) {
+    window.clearTimeout(idleVarietyTimer);
+    idleVarietyTimer = null;
+  }
+}
+
+function scheduleNextIdleVariety() {
+  clearIdleVarietyTimer();
+  if (!isShenshen2D.value || collapsed.value) return;
+  const delayMs = 7800 + Math.floor(Math.random() * 5200);
+  idleVarietyTimer = window.setTimeout(() => {
+    if (!isShenshen2D.value || collapsed.value) return;
+    if (performance.now() < manualMoodLockUntil.value) {
+      scheduleNextIdleVariety();
+      return;
+    }
+    // 平时待机自动轮播全部 80+ 休闲 / 吃货 / 节日 / 思考趣味动画！
+    const ambientTags = ['idle_var', 'idle_var', 'food', 'festival', 'talk', 'move'];
+    const pickTag = ambientTags[Math.floor(Math.random() * ambientTags.length)];
+    const clip = pickRandomShenshenClip(pickTag, activeShenshenClip.value.id);
+    playShenshenClip(clip, { loop: false, announce: false });
+  }, delayMs);
+}
+
+function playShenshenClip(clip: ShenshenClip, opts: { loop?: boolean; announce?: boolean } = {}) {
+  if (!isShenshen2D.value || collapsed.value) return;
+  const loop = Boolean(opts.loop);
+  activeShenshenClip.value = clip;
+  if (opts.announce !== false && clip.id !== idleMainClip.id) {
+    pulseClipBadge(3200);
+  }
+  clearIdleVarietyTimer();
+
+  const curSlot = activeVideoSlot.value;
+  const curEl = curSlot === 0 ? videoRef0.value : videoRef1.value;
+  // 若同槽位已是目标 URL，直接续播/重头播，避免重加载闪烁
+  if (videoSlots.value[curSlot].src === clip.url && curEl) {
+    videoSlots.value[curSlot].loop = loop;
+    curEl.loop = loop;
+    if (!loop) {
+      try { curEl.currentTime = 0; } catch { /* ignore */ }
+    }
+    void curEl.play().catch(() => {});
+    if (loop && clip.id === idleMainClip.id) {
+      scheduleNextIdleVariety();
+    }
+    return;
+  }
+
+  const nextSlot: 0 | 1 = curSlot === 0 ? 1 : 0;
+  const token = ++shenshenSwitchToken;
+  videoSlots.value[nextSlot] = { src: clip.url, loop };
+
+  void nextTick(() => {
+    const nextEl = nextSlot === 0 ? videoRef0.value : videoRef1.value;
+    if (!nextEl || token !== shenshenSwitchToken) return;
+    let swapped = false;
+    const commitSwap = () => {
+      if (swapped || token !== shenshenSwitchToken) return;
+      swapped = true;
+      nextEl.removeEventListener('canplay', commitSwap);
+      nextEl.removeEventListener('loadeddata', commitSwap);
+      void nextEl.play().catch(() => {});
+      activeVideoSlot.value = nextSlot;
+      if (loop && clip.id === idleMainClip.id) {
+        scheduleNextIdleVariety();
+      }
+    };
+    nextEl.addEventListener('canplay', commitSwap, { once: true });
+    nextEl.addEventListener('loadeddata', commitSwap, { once: true });
+    try {
+      nextEl.load();
+    } catch { /* ignore */ }
+    // 兜底：若已命中浏览器缓存或事件迟滞，220ms 后强制切入
+    window.setTimeout(commitSwap, 220);
+  });
+}
+
+function onVideoEnded(slot: 0 | 1) {
+  if (slot !== activeVideoSlot.value) return;
+  if (videoSlots.value[slot].loop) return;
+  // 非循环一次性动作播完后，平滑回到「待机呼吸休闲」并预约下一段随机趣味动画
+  playShenshenClip(idleMainClip, { loop: true, announce: false });
+}
+
+function playShenshenForMood(mood: HoloAdjutantMood, announce = false) {
+  if (!isShenshen2D.value) return;
+  if (mood === 'idle') {
+    playShenshenClip(idleMainClip, { loop: true, announce: false });
+    return;
+  }
+  const clip = pickRandomShenshenClip(mood, activeShenshenClip.value.id);
+  playShenshenClip(clip, { loop: false, announce });
+}
+
+function onPokeShenshen() {
+  if (!isShenshen2D.value) return;
+  pokeBounce.value = false;
+  void nextTick(() => {
+    pokeBounce.value = true;
+    window.setTimeout(() => { pokeBounce.value = false; }, 320);
+  });
+  manualMoodLockUntil.value = performance.now() + 7000;
+  // 点击互动池：5段原生点击回应 + 招牌特效（蓝鲸现世/鲸鱼吐泡泡/吃Token/变鸽子）
+  const clickPool = [
+    ...getShenshenClipsByTag('click'),
+    ...SHENSHEN_CLIPS.filter((c) => /蓝鲸现世|鲸鱼吐泡泡|吃Token|变鸽子|开心跃动|雀跃庆祝/.test(c.label)),
+  ];
+  const filtered = clickPool.filter((c) => c.id !== activeShenshenClip.value.id);
+  const src = filtered.length > 0 ? filtered : clickPool;
+  const pick = src[Math.floor(Math.random() * src.length)] ?? pickRandomShenshenClip('click');
+  playShenshenClip(pick, { loop: false, announce: true });
+}
+
+function triggerShenshenCategory(tag: string) {
+  manualMoodLockUntil.value = performance.now() + 8000;
+  if (tag === 'treasury') {
+    const t = props.treasury ?? 10000;
+    const subTag = t < 5000 ? 'treasury_poor' : 'treasury_rich';
+    playShenshenClip(pickRandomShenshenClip(subTag, activeShenshenClip.value.id), { loop: false, announce: true });
+    return;
+  }
+  playShenshenClip(pickRandomShenshenClip(tag, activeShenshenClip.value.id), { loop: false, announce: true });
+}
+
+function onSelectSpecificClip(ev: Event) {
+  const id = (ev.target as HTMLSelectElement).value;
+  const clip = SHENSHEN_CLIPS.find((c) => c.id === id);
+  if (!clip) return;
+  manualMoodLockUntil.value = performance.now() + 10000;
+  playShenshenClip(clip, { loop: clip.id === idleMainClip.id, announce: true });
+}
+
+// === 3D 全息副官控制 ===
 function mountHolo3D() {
-  if (!stageRef.value || holo3D) return;
+  if (isShenshen2D.value || !stageRef.value || holo3D) return;
   holo3D = new HologramAdjutant3D(stageRef.value, userTheme.value);
   holo3D.setOnClipChange((clip) => {
     activeClipName.value = clip;
   });
   holo3D.setVisualStyle(visualStyle.value);
   holo3D.setCameraFraming(camFraming.value);
-  const preset = presets.find((p) => p.id === selectedPresetId.value) ?? presets[0];
+  const preset = presets.find((p) => p.id === selectedAvatarId.value) ?? presets[0];
   if (preset) {
     void holo3D.loadAvatar(preset);
   }
   holo3D.playMood(currentMood.value, true);
+}
+
+function disposeHolo3D() {
+  holo3D?.dispose();
+  holo3D = null;
 }
 
 function toggleVisualStyle() {
@@ -298,16 +593,15 @@ function toggleFraming() {
   holo3D?.setCameraFraming(camFraming.value);
 }
 
-function disposeHolo3D() {
-  holo3D?.dispose();
-  holo3D = null;
-}
-
 async function expandWidget() {
   collapsed.value = false;
   await nextTick();
-  mountHolo3D();
-  holo3D?.triggerBeamIn();
+  if (isShenshen2D.value) {
+    playShenshenClip(idleMainClip, { loop: true, announce: false });
+  } else {
+    mountHolo3D();
+    holo3D?.triggerBeamIn();
+  }
 }
 
 function triggerRebeam() {
@@ -316,9 +610,13 @@ function triggerRebeam() {
 
 function selectMood(m: HoloAdjutantMood) {
   currentMood.value = m;
-  manualMoodLockUntil.value = performance.now() + 8000;
-  holo3D?.playMood(m);
-  if (holo3D) activeClipName.value = holo3D.getActiveClipName();
+  manualMoodLockUntil.value = performance.now() + 9000;
+  if (isShenshen2D.value) {
+    playShenshenForMood(m, true);
+  } else {
+    holo3D?.playMood(m);
+    if (holo3D) activeClipName.value = holo3D.getActiveClipName();
+  }
 }
 
 function cyclePose() {
@@ -338,7 +636,11 @@ function nextBriefing() {
   const item = currentItem.value;
   if (item) {
     currentMood.value = item.mood;
-    holo3D?.playMood(item.mood);
+    if (isShenshen2D.value) {
+      playShenshenForMood(item.mood, true);
+    } else {
+      holo3D?.playMood(item.mood);
+    }
   }
 }
 
@@ -346,59 +648,113 @@ function runItemAction(item: HoloBriefingItem) {
   emit('action', item);
 }
 
-watch(selectedPresetId, (id) => {
+// 切换 2D 深深 <-> 3D 全息副官
+watch(selectedAvatarId, async (id) => {
+  if (id === 'shenshen_2d') {
+    disposeHolo3D();
+    await nextTick();
+    playShenshenClip(pickRandomShenshenClip('greet'), { loop: false, announce: true });
+    return;
+  }
+  clearIdleVarietyTimer();
+  await nextTick();
   const preset = presets.find((p) => p.id === id);
-  if (preset && holo3D) {
+  if (!holo3D) {
+    mountHolo3D();
+  } else if (preset) {
     void holo3D.loadAvatar(preset);
   }
 });
 
 watch(collapsed, (isCollapsed) => {
   if (isCollapsed) {
+    settingsOpen.value = false;
+    clearIdleVarietyTimer();
     disposeHolo3D();
   }
 });
 
+// 监听即时战讯 / 指令回执
 watch(
   () => props.liveDispatchSeq,
   () => {
     const txt = (props.liveDispatchText || '').trim();
     if (!txt) return;
     const isUrgent = /敌|交战|警报|拦截|危机|爆发|急报|失利/.test(txt);
+    const isVictory = /胜利|大捷|晋升|竣工|完成|整编|圆满|攻克|击退|达成/.test(txt);
     liveNotice.value = {
       id: `live_${props.liveDispatchSeq}`,
       level: isUrgent ? 'alert' : 'info',
-      tag: isUrgent ? '实时战讯' : '副官回执',
-      title: isUrgent ? '前线紧急通联回传' : '最新司令部执行回执',
+      tag: isUrgent ? '实时战讯' : (isVictory ? '捷报喜讯' : '副官回执'),
+      title: isUrgent ? '前线紧急通联' : (isVictory ? '捷报回传！' : '司令部执行回执'),
       body: txt,
       mood: isUrgent ? 'alert' : 'report',
     };
     activeIdx.value = 0;
     currentMood.value = liveNotice.value.mood;
-    holo3D?.playMood(liveNotice.value.mood);
-    holo3D?.triggerBeamIn();
+    if (isShenshen2D.value) {
+      const targetTag = isUrgent ? 'alert' : (isVictory ? 'victory' : 'report');
+      playShenshenClip(pickRandomShenshenClip(targetTag, activeShenshenClip.value.id), { loop: false, announce: true });
+    } else {
+      holo3D?.playMood(liveNotice.value.mood);
+      holo3D?.triggerBeamIn();
+    }
   },
 );
 
+// 监听国库变化 -> 深深自动演「钱袋满溢 / 数金皱眉 / 袋空如洗」
+const lastTreasury = ref<number | undefined>(props.treasury);
+watch(
+  () => props.treasury,
+  (val) => {
+    if (val === undefined) return;
+    const prev = lastTreasury.value;
+    lastTreasury.value = val;
+    if (!isShenshen2D.value || collapsed.value || prev === undefined) return;
+    const delta = val - prev;
+    if (delta >= 500) {
+      playShenshenClip(pickRandomShenshenClip('treasury_rich', activeShenshenClip.value.id), { loop: false, announce: true });
+    } else if (delta <= -500 || (val < 4000 && prev >= 4000)) {
+      playShenshenClip(pickRandomShenshenClip('treasury_poor', activeShenshenClip.value.id), { loop: false, announce: true });
+    }
+  },
+);
+
+// 监听当前主战报变更
 watch(
   () => currentItem.value?.id,
   () => {
     if (performance.now() < manualMoodLockUntil.value) return;
     const item = currentItem.value;
-    if (item && holo3D) {
-      currentMood.value = item.mood;
+    if (!item) return;
+    currentMood.value = item.mood;
+    if (isShenshen2D.value) {
+      playShenshenForMood(item.mood, false);
+    } else if (holo3D) {
       holo3D.playMood(item.mood);
     }
   },
 );
 
 onMounted(() => {
-  if (!collapsed.value) {
+  if (collapsed.value) return;
+  if (isShenshen2D.value) {
+    // 初登场由深深元气挥手或对应战情开场，然后平滑衔接待机与随机动画轮播
+    const initMood = currentItem.value?.mood ?? 'idle';
+    currentMood.value = initMood;
+    if (initMood === 'alert') {
+      playShenshenClip(pickRandomShenshenClip('alert'), { loop: false, announce: true });
+    } else {
+      playShenshenClip(pickRandomShenshenClip('greet'), { loop: false, announce: true });
+    }
+  } else {
     mountHolo3D();
   }
 });
 
 onUnmounted(() => {
+  clearIdleVarietyTimer();
+  if (clipBadgeTimer.value !== null) window.clearTimeout(clipBadgeTimer.value);
   disposeHolo3D();
 });
 </script>
@@ -407,132 +763,178 @@ onUnmounted(() => {
 .ha-wrap {
   position: fixed;
   left: calc(clamp(310px, 22vw, 368px) + 26px);
-  bottom: 68px;
+  bottom: 64px;
   z-index: 34;
-  pointer-events: auto;
+  pointer-events: none;
   transition: left 0.22s ease, bottom 0.22s ease;
 }
 .ha-wrap.orbit {
-  left: 18px;
+  left: 16px;
   bottom: 52px;
 }
 
 .ha-pill-btn {
+  pointer-events: auto;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
+  gap: 7px;
+  padding: 6px 12px;
   border-radius: 999px;
-  border: 1px solid rgba(34, 211, 238, 0.52);
-  background: linear-gradient(135deg, rgba(6, 20, 38, 0.90), rgba(10, 34, 58, 0.86));
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  background: rgba(6, 18, 36, 0.88);
   color: #e0f7ff;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 700;
   cursor: pointer;
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.55), 0 0 18px rgba(34, 211, 238, 0.22);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55), 0 0 14px rgba(34, 211, 238, 0.2);
   backdrop-filter: blur(8px);
 }
 .ha-pill-btn:hover {
   border-color: rgba(103, 232, 249, 0.9);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.6), 0 0 24px rgba(34, 211, 238, 0.36);
 }
 .ha-pulse-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: #22d3ee;
-  box-shadow: 0 0 10px #22d3ee;
+  box-shadow: 0 0 8px #22d3ee;
 }
 .ha-pulse-dot.alert {
   background: #fb7185;
-  box-shadow: 0 0 12px #fb7185;
+  box-shadow: 0 0 10px #fb7185;
   animation: ha-blink 1.1s infinite ease-in-out;
 }
 .ha-pill-badge {
-  padding: 1px 7px;
+  padding: 0 6px;
   border-radius: 999px;
   font-size: 11px;
-  background: rgba(34, 211, 238, 0.2);
+  background: rgba(34, 211, 238, 0.22);
   color: #67e8f9;
 }
 .ha-pill-badge.alert {
-  background: rgba(244, 63, 94, 0.26);
+  background: rgba(244, 63, 94, 0.28);
   color: #fda4af;
 }
 
-.ha-panel {
-  display: grid;
-  grid-template-columns: 204px 236px;
-  gap: 0;
-  width: 440px;
-  height: 316px;
-  border-radius: 14px;
-  border: 1px solid rgba(34, 211, 238, 0.38);
-  background: linear-gradient(155deg, rgba(4, 15, 30, 0.84), rgba(6, 20, 38, 0.90));
-  box-shadow:
-    0 14px 36px rgba(0, 0, 0, 0.62),
-    inset 0 0 24px rgba(34, 211, 238, 0.08),
-    0 0 22px rgba(34, 211, 238, 0.14);
-  backdrop-filter: blur(8px);
-  overflow: hidden;
-}
-.ha-wrap.urgent .ha-panel {
-  border-color: rgba(251, 113, 133, 0.56);
-  box-shadow:
-    0 14px 36px rgba(0, 0, 0, 0.65),
-    inset 0 0 26px rgba(251, 113, 133, 0.10),
-    0 0 24px rgba(251, 113, 133, 0.22);
+/* 无边框悬浮组合：左侧透明角色直浮星海，右侧紧致自适应战情气泡 */
+.ha-floating-dock {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  pointer-events: none;
 }
 
-.ha-stage-box {
+.ha-char-stage {
   position: relative;
-  width: 204px;
-  height: 316px;
-  background: radial-gradient(ellipse at 50% 84%, rgba(34, 211, 238, 0.18), rgba(2, 10, 22, 0.45) 68%, transparent 100%);
-  border-right: 1px solid rgba(56, 189, 248, 0.18);
-  overflow: hidden;
+  width: 152px;
+  height: 184px;
+  flex-shrink: 0;
+  pointer-events: auto;
+  transition: transform 0.24s cubic-bezier(0.22, 1.4, 0.36, 1);
 }
-.ha-wrap.urgent .ha-stage-box {
-  background: radial-gradient(ellipse at 50% 84%, rgba(251, 113, 133, 0.22), rgba(18, 6, 14, 0.45) 68%, transparent 100%);
+.ha-char-stage.is-3d {
+  width: 158px;
+  height: 204px;
+}
+.ha-char-stage.poking {
+  transform: scale(1.06) translateY(-4px);
+}
+
+/* 2D 深深透明舞台（无实心黑盒，仅脚下柔和微光垫） */
+.ha-shenshen-box {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+  overflow: visible;
+}
+.ha-floor-glow {
+  position: absolute;
+  left: 50%;
+  bottom: 4px;
+  transform: translateX(-50%);
+  width: 114px;
+  height: 22px;
+  border-radius: 50%;
+  background: radial-gradient(ellipse at center, rgba(56, 189, 248, 0.34) 0%, rgba(34, 211, 238, 0.12) 48%, transparent 74%);
+  pointer-events: none;
+  filter: blur(1px);
+}
+.ha-floor-glow.alert {
+  background: radial-gradient(ellipse at center, rgba(251, 113, 133, 0.42) 0%, rgba(244, 63, 94, 0.14) 50%, transparent 74%);
+}
+.ha-floor-glow.report {
+  background: radial-gradient(ellipse at center, rgba(251, 191, 36, 0.34) 0%, rgba(245, 158, 11, 0.12) 50%, transparent 74%);
+}
+
+.ha-shenshen-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 52%;
+  transform: scale(1.22);
+  transform-origin: 50% 62%;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+  pointer-events: none;
+  filter: drop-shadow(0 6px 14px rgba(2, 12, 28, 0.62));
+}
+.ha-shenshen-video.active {
+  opacity: 1;
+}
+
+/* 3D 透明直浮画布 */
+.ha-3d-box {
+  position: relative;
+  width: 100%;
+  height: 100%;
 }
 .ha-stage-canvas {
   width: 100%;
   height: 100%;
   cursor: grab;
+  filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.45));
 }
 .ha-stage-canvas:active {
   cursor: grabbing;
 }
 
-.ha-stage-tag {
+.ha-clip-pill {
   position: absolute;
-  left: 8px;
-  top: 8px;
+  left: 50%;
+  top: 2px;
+  transform: translateX(-50%);
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: rgba(4, 14, 28, 0.80);
-  border: 1px solid rgba(56, 189, 248, 0.34);
-  color: #bae6fd;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(5, 16, 34, 0.84);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  color: #e0f7ff;
   font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+}
+.ha-clip-pill.interactive {
+  pointer-events: auto;
   cursor: pointer;
 }
-.ha-stage-tag:hover {
-  border-color: rgba(103, 232, 249, 0.8);
-  background: rgba(8, 36, 62, 0.9);
-  color: #f0f9ff;
+.ha-clip-pill.interactive:hover {
+  border-color: rgba(103, 232, 249, 0.88);
+  background: rgba(10, 38, 66, 0.92);
 }
-.ha-tag-cycle {
-  font-size: 10px;
-  opacity: 0.78;
-}
+
 .ha-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: #22d3ee;
+  flex-shrink: 0;
 }
 .ha-dot.alert {
   background: #fb7185;
@@ -545,128 +947,66 @@ onUnmounted(() => {
   background: #fbbf24;
 }
 
-.ha-stage-tools {
-  position: absolute;
-  left: 7px;
-  right: 7px;
-  bottom: 7px;
-  display: flex;
-  justify-content: space-between;
-  gap: 4px;
-}
-.ha-mini-tool {
-  padding: 2px 6px;
-  border-radius: 5px;
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  background: rgba(4, 16, 32, 0.82);
-  color: #bae6fd;
-  font-size: 10.5px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.ha-mini-tool.active {
-  border-color: rgba(34, 211, 238, 0.85);
-  background: rgba(14, 116, 144, 0.45);
-  color: #f0f9ff;
-}
-.ha-mini-tool:hover {
-  background: rgba(14, 116, 144, 0.6);
-  color: #fff;
+/* 右侧紧致战情气泡列 */
+.ha-bubble-col {
+  position: relative;
+  width: 242px;
+  pointer-events: auto;
 }
 
-.ha-info-box {
+.ha-bubble {
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  padding: 9px 11px;
-  gap: 6px;
-  min-width: 0;
+  gap: 5px;
+  padding: 8px 10px 9px;
+  border-radius: 12px;
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  background: linear-gradient(155deg, rgba(6, 18, 36, 0.86), rgba(8, 22, 44, 0.90));
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.56),
+    inset 0 0 18px rgba(34, 211, 238, 0.06);
+  backdrop-filter: blur(8px);
+}
+.ha-bubble.alert {
+  border-color: rgba(251, 113, 133, 0.54);
+  background: linear-gradient(155deg, rgba(32, 10, 22, 0.86), rgba(14, 16, 32, 0.90));
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.6),
+    inset 0 0 18px rgba(251, 113, 133, 0.09);
+}
+.ha-bubble.warn {
+  border-color: rgba(251, 191, 36, 0.42);
 }
 
 .ha-head {
   display: flex;
   justify-content: space-between;
-  align-items: flex-start;
-  gap: 6px;
-  border-bottom: 1px solid rgba(56, 189, 248, 0.16);
-  padding-bottom: 5px;
+  align-items: center;
+  gap: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
 }
 .ha-head-l {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  gap: 5px;
   min-width: 0;
 }
-.ha-kicker {
-  font-size: 9.5px;
-  letter-spacing: 0.08em;
-  color: #38bdf8;
-  font-weight: 700;
-}
 .ha-name {
-  font-size: 12.5px;
+  font-size: 11.5px;
   color: #f1f5f9;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.ha-head-r {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-.ha-counter {
-  font-size: 11px;
-  color: #94a3b8;
-  font-variant-numeric: tabular-nums;
-}
-.ha-icon-btn {
-  width: 21px;
-  height: 21px;
-  border-radius: 5px;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  background: rgba(15, 23, 42, 0.72);
-  color: #cbd5e1;
-  font-size: 12px;
-  line-height: 1;
-  cursor: pointer;
-}
-.ha-icon-btn:hover {
-  border-color: rgba(56, 189, 248, 0.65);
-  color: #fff;
-}
-
-.ha-msg-card {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 7px 8px;
-  border-radius: 8px;
-  background: rgba(8, 22, 42, 0.78);
-  border: 1px solid rgba(56, 189, 248, 0.22);
-}
-.ha-msg-card.alert {
-  background: rgba(44, 12, 24, 0.72);
-  border-color: rgba(251, 113, 133, 0.45);
-}
-.ha-msg-card.warn {
-  background: rgba(38, 26, 8, 0.72);
-  border-color: rgba(251, 191, 36, 0.38);
-}
-.ha-msg-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
 .ha-lvl-tag {
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
-  padding: 1px 6px;
+  padding: 1px 5px;
   border-radius: 4px;
   background: rgba(34, 211, 238, 0.18);
   color: #67e8f9;
+  flex-shrink: 0;
 }
 .ha-lvl-tag.alert {
   background: rgba(244, 63, 94, 0.28);
@@ -676,23 +1016,59 @@ onUnmounted(() => {
   background: rgba(245, 158, 11, 0.24);
   color: #fde68a;
 }
-.ha-msg-time {
+
+.ha-head-r {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.ha-counter {
   font-size: 10px;
   color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+  margin-right: 1px;
 }
+.ha-icon-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.72);
+  color: #cbd5e1;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.ha-icon-btn:hover,
+.ha-icon-btn.active {
+  border-color: rgba(56, 189, 248, 0.7);
+  background: rgba(14, 116, 144, 0.36);
+  color: #fff;
+}
+
 .ha-msg-title {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 700;
   color: #f8fafc;
   line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ha-msg-body {
   margin: 0;
-  flex: 1;
-  font-size: 11.5px;
-  line-height: 1.45;
+  font-size: 11px;
+  line-height: 1.44;
   color: #cbd5e1;
-  overflow-y: auto;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 .ha-msg-actions {
   display: flex;
@@ -701,10 +1077,10 @@ onUnmounted(() => {
 }
 .ha-act-btn {
   flex: 1;
-  padding: 4px 7px;
+  padding: 4px 8px;
   border-radius: 6px;
   border: 1px solid rgba(56, 189, 248, 0.48);
-  background: rgba(14, 116, 144, 0.32);
+  background: rgba(14, 116, 144, 0.34);
   color: #e0f7ff;
   font-size: 11px;
   font-weight: 700;
@@ -715,19 +1091,96 @@ onUnmounted(() => {
 }
 .ha-act-btn.alert {
   border-color: rgba(251, 113, 133, 0.65);
-  background: rgba(190, 18, 60, 0.42);
+  background: rgba(190, 18, 60, 0.44);
   color: #ffe4e6;
 }
 .ha-act-btn.warn {
   border-color: rgba(251, 191, 36, 0.58);
-  background: rgba(180, 83, 9, 0.38);
+  background: rgba(180, 83, 9, 0.40);
   color: #fef3c7;
 }
 .ha-act-btn.ghost {
   flex: 0 0 auto;
-  border-color: rgba(148, 163, 184, 0.3);
+  border-color: rgba(148, 163, 184, 0.28);
   background: rgba(15, 23, 42, 0.65);
   color: #94a3b8;
+}
+
+/* 向上弹出的轻量设置与动作点播抽屉 */
+.ha-drawer {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  width: 268px;
+  padding: 10px 11px;
+  border-radius: 12px;
+  border: 1px solid rgba(56, 189, 248, 0.48);
+  background: rgba(6, 16, 34, 0.95);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72), 0 0 20px rgba(34, 211, 238, 0.16);
+  backdrop-filter: blur(10px);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  z-index: 40;
+}
+.ha-drawer-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: #e0f7ff;
+  padding-bottom: 5px;
+  border-bottom: 1px solid rgba(56, 189, 248, 0.2);
+}
+.ha-drawer-label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+.ha-drawer-label {
+  font-size: 10.5px;
+  color: #94a3b8;
+  font-weight: 600;
+}
+.ha-now-playing {
+  font-size: 10.5px;
+  color: #67e8f9;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ha-select {
+  width: 100%;
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  background: rgba(8, 20, 38, 0.94);
+  color: #f1f5f9;
+  font-size: 11.5px;
+}
+
+.ha-cat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+}
+.ha-cat-btn {
+  padding: 5px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.26);
+  background: rgba(12, 28, 52, 0.78);
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+.ha-cat-btn:hover {
+  border-color: rgba(56, 189, 248, 0.78);
+  background: rgba(14, 116, 144, 0.38);
+  color: #fff;
 }
 
 .ha-mood-bar {
@@ -736,46 +1189,51 @@ onUnmounted(() => {
   gap: 4px;
 }
 .ha-mood-btn {
-  padding: 3px 0;
+  padding: 4px 0;
   border-radius: 5px;
-  border: 1px solid rgba(56, 189, 248, 0.22);
-  background: rgba(10, 22, 40, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  background: rgba(10, 22, 40, 0.78);
   color: #94a3b8;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
 }
 .ha-mood-btn.active {
-  border-color: rgba(34, 211, 238, 0.75);
-  background: rgba(14, 116, 144, 0.38);
+  border-color: rgba(34, 211, 238, 0.8);
+  background: rgba(14, 116, 144, 0.42);
   color: #e0f7ff;
 }
 
-.ha-footer-ctrl {
+.ha-3d-ctrl-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
 }
-.ha-select {
-  flex: 1;
-  min-width: 0;
-  padding: 3px 6px;
+.ha-mini-tool {
+  padding: 4px 7px;
   border-radius: 5px;
-  border: 1px solid rgba(56, 189, 248, 0.28);
-  background: rgba(8, 18, 34, 0.9);
-  color: #e2e8f0;
-  font-size: 11px;
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  background: rgba(8, 22, 42, 0.85);
+  color: #bae6fd;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ha-mini-tool.active {
+  border-color: rgba(34, 211, 238, 0.85);
+  background: rgba(14, 116, 144, 0.48);
+  color: #f0f9ff;
 }
 .ha-theme-dots {
   display: flex;
   gap: 4px;
-  flex-shrink: 0;
+  margin-left: auto;
 }
 .ha-tdot {
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  border: 1.5px solid rgba(255, 255, 255, 0.25);
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
   cursor: pointer;
   padding: 0;
 }
@@ -787,6 +1245,11 @@ onUnmounted(() => {
   box-shadow: 0 0 8px currentColor;
   transform: scale(1.12);
 }
+
+.ha-fade-enter-active, .ha-fade-leave-active { transition: opacity 0.2s ease; }
+.ha-fade-enter-from, .ha-fade-leave-to { opacity: 0; }
+.ha-pop-enter-active, .ha-pop-leave-active { transition: opacity 0.16s ease, transform 0.16s ease; }
+.ha-pop-enter-from, .ha-pop-leave-to { opacity: 0; transform: translateY(6px); }
 
 @keyframes ha-blink {
   0%, 100% { opacity: 1; }

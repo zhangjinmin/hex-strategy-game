@@ -268,12 +268,14 @@
           <div class="hq-card">
             <div class="hq-card-head"><strong>⚔ 实战出击、实弹演训与参谋献策</strong></div>
 
-            <!-- 当前可参战前线对峙 -->
+            <!-- 当前正面接敌星域（本人在场强制参战 / 统帅部前线急电） -->
             <div v-if="engageableNodes.length > 0" class="hq-alert-box">
-              <div class="hq-sub-head">🔥 前线接敌星域（有权亲临 3D 决战）</div>
+              <div class="hq-sub-head">🔥 前线正面接敌星域（须即刻裁定迎战或撤退）</div>
               <div v-for="sn in engageableNodes" :key="sn.id" class="hq-q-row">
-                <span><b>{{ sn.name }}</b> · 双方主力正面对峙！</span>
-                <button type="button" class="hq-btn gold" @click="engageNode(sn.id)">⚔ 发起星域会战</button>
+                <span><b>{{ sn.name }}</b> · {{ engine.isPlayerPresentAtNode(sn.id) ? '你所在舰队已与敌军进入射界！' : '双方主力已正面交锋！' }}</span>
+                <button type="button" class="hq-btn gold" @click="engageNode(sn.id)">
+                  {{ engine.isPlayerPresentAtNode(sn.id) ? '⚔ 进入战前指挥台' : '📡 裁定前线战事' }}
+                </button>
               </div>
             </div>
 

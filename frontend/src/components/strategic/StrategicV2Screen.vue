@@ -514,9 +514,15 @@
           <template v-else>前线雷达探测</template>
         </div>
         <div v-if="selectedNodeContested && canEngageSelectedNode" class="sv2-contested-cta" data-can-engage-cta>
-          <div class="sv2-contested-msg">⚔ 敌我舰队正于「{{ selectedSystem.name }}」星域正面直接对峙！</div>
-          <button class="sv2-btn gold w-full" @click="engageSelectedContestedNode">
-            ⚔ 立即发起星域会战（3D 战术 / 自动演算）
+          <div class="sv2-contested-msg">
+            {{ selectedNodePlayerPresent
+              ? `⚔ 强制接敌待决：我军已在「${selectedSystem.name}」与敌军进入射程（推进推演即强制开火）`
+              : `📡 统帅部前线急电：「${selectedSystem.name}」双方主力已正面接敌（启动推演即全面打响）` }}
+          </div>
+          <button class="sv2-btn gold w-full" data-open-encounter-btn @click="engageSelectedContestedNode">
+            {{ selectedNodePlayerPresent
+              ? '⚔ 进入战前指挥台（亲临 3D / 快速演算 / 撤退）'
+              : '📡 裁定前线战事（越级 3D 指挥 / 委任演算）' }}
           </button>
         </div>
         <div v-else-if="selectedNodeContested && selectedNodeIntel !== 'fog'" class="sv2-remote-clash-note" data-remote-clash-note>
@@ -737,10 +743,22 @@
     <div v-if="toastText" class="sv2-toast">{{ toastText }}</div>
 
     <!-- 遭遇战自动暂停弹窗：亲临 TacticalV2 或 自动演算 -->
-    <div v-if="pendingEncounter" class="sv2-modal-mask">
-      <div class="sv2-enc-card">
-        <div class="sv2-enc-kicker">⚔ 星域遭遇战警报 · {{ pendingEncounter.triggeredDateLabel }}</div>
-        <div class="sv2-enc-title">{{ pendingEncounter.nodeName }}星域大会战</div>
+    <div v-if="pendingEncounter" class="sv2-modal-mask" data-encounter-modal>
+      <div class="sv2-enc-card" :class="pendingEncounter.involvement">
+        <div class="sv2-enc-kicker">
+          {{ pendingEncounter.involvement === 'frontline_mandatory'
+            ? `⚔ 正面接敌 · 强制参战 · ${pendingEncounter.triggeredDateLabel}`
+            : `📡 最高统帅部前线急电 · ${pendingEncounter.triggeredDateLabel}` }}
+        </div>
+        <div class="sv2-enc-title">{{ pendingEncounter.nodeName }}星域遭遇战</div>
+        <div class="sv2-enc-banner" :class="pendingEncounter.involvement" data-encounter-banner>
+          <template v-if="pendingEncounter.involvement === 'frontline_mandatory'">
+            你所在的 <b>{{ pendingEncounter.playerFleetLabel }}</b> 已在「{{ pendingEncounter.nodeName }}」与敌军主力进入射界，战斗已无法回避！请即刻下达作战指令：
+          </template>
+          <template v-else>
+            前线「{{ pendingEncounter.nodeName }}」敌我主力已正式交火！你作为最高统帅统筹全军，可选择越级亲临 3D 指挥，或委任前线提督自主决战：
+          </template>
+        </div>
         <div class="sv2-enc-map">
           战场地图：<b>{{ pendingEncounter.mapId === 'iserlohn' ? '伊谢尔伦要塞回廊（含雷神之锤！）' : (pendingEncounter.mapId === 'geiersburg' ? '秃鹰之城要塞防线（含秃鹰之钩超X光炮！）' : (pendingEncounter.mapId === 'artemis_necklace' ? '海尼森轨道防线（女神的首饰 12 卫星阵！）' : '动态随机立体星域')) }}</b>
         </div>
@@ -768,8 +786,36 @@
           </div>
         </div>
         <div class="sv2-enc-actions">
-          <button class="sv2-btn gold big" @click="enterTacticalV2Battle">★ 亲临指挥 · 进入 3D 舰队决战</button>
-          <button class="sv2-btn big" @click="autoResolveBattle">⚡ 自动战略演算</button>
+          <button class="sv2-btn gold big" data-enc-enter-3d @click="enterTacticalV2Battle">
+            {{ pendingEncounter.involvement === 'frontline_mandatory'
+              ? '★ 亲临舰桥 · 进入 3D 舰队决战'
+              : '★ 越级亲临指挥 · 接管 3D 决战' }}
+          </button>
+          <button class="sv2-btn big" data-enc-auto-resolve @click="autoResolveBattle">
+            {{ pendingEncounter.involvement === 'frontline_mandatory'
+              ? '⚡ 委任快速演算（跳过 3D 自动结算）'
+              : '⚡ 委任前线提督自主决战（快速演算）' }}
+          </button>
+        </div>
+        <!-- 4EX 正统战略撤退行（仅本人在场遭遇战展示：有退路且具指挥权可带损撤退，随军副官/背水绝境给出明确军规说明） -->
+        <div v-if="pendingEncounter.involvement === 'frontline_mandatory'" class="sv2-enc-retreat-row">
+          <button
+            v-if="pendingEncounter.canRetreat"
+            class="sv2-btn sv2-enc-retreat-btn"
+            data-enc-retreat
+            @click="retreatFromBattle"
+          >
+            🏳 战略撤退至「{{ pendingEncounter.retreatTargetNodeName }}」（脱离接触 · 殿后战损约 10% · 士气 -16）
+          </button>
+          <div v-else class="sv2-enc-retreat-locked" data-enc-retreat-locked>
+            🔒 不可撤退：{{ pendingEncounter.retreatBlockedReason }}
+          </div>
+        </div>
+        <!-- 仅开局首月未启动推演前，允许先暂缓看一眼星图/整编副官；点击启动实时推演即强制弹回，绝不可跳过！ -->
+        <div v-if="pendingEncounter.canDeferToMap" class="sv2-enc-defer-row">
+          <button type="button" class="sv2-enc-defer-btn" data-enc-defer @click="deferBattleToMap">
+            暂缓开火 · 先检视星图与舰队整编（点击「结束本月·启动实时推演」即强制交战）
+          </button>
         </div>
       </div>
     </div>
@@ -970,12 +1016,13 @@
       @remove="onRemoveStaff"
     />
 
-    <!-- 3D 全息副官实时通报浮窗（底部投影仪 + 条纹切片 3D 骨骼动画，无弹窗遮挡时常驻辅佐！） -->
+    <!-- 副官悬浮伴随组件（默认 DeepSeek 2D 百变桌宠「深深」106段透明动画，可一键切换 3D 全息副官） -->
     <HoloAdjutantWidget
       v-if="!showHqHub && !showCareerHub && !showSaveLoadModal && !showFezzanCouncil && !pendingEncounter && !winnerFaction"
       :faction="playerFaction"
       :view-mode="viewMode"
       :date-label="dateLabel"
+      :treasury="playerTreasury"
       :items="holoBriefingItems"
       :live-dispatch-text="holoLiveText"
       :live-dispatch-seq="holoLiveSeq"
@@ -1270,6 +1317,10 @@ const selectedNodeContested = computed(() => {
   const fls = selectedNodeFleets.value;
   return fls.some((f) => f.faction === 'empire') && fls.some((f) => f.faction === 'alliance');
 });
+const selectedNodePlayerPresent = computed(() => {
+  void staffVersion.value;
+  return selectedNodeId.value !== null && engine.isPlayerPresentAtNode(selectedNodeId.value);
+});
 const canEngageSelectedNode = computed(() => {
   void staffVersion.value;
   return selectedNodeId.value !== null && engine.canPlayerEngageNode(selectedNodeId.value);
@@ -1365,18 +1416,21 @@ const holoBriefingItems = computed<HoloBriefingItem[]>(() => {
   const fac = playerFaction.value;
   const rankAddr = authority.value.tier >= 4 ? '元帅阁下' : (authority.value.tier >= 3 ? '提督阁下' : '长官');
 
-  // 1) 敌我正面交战/对峙警报
+  // 1) 敌我正面交战/接敌警报（区分本人在场强制迎战 vs 最高统帅前线急电）
   const contestedNodes = systems.value.filter((s) => engine.isNodeContested(s.id) && engine.canPlayerEngageNode(s.id));
   for (const cn of contestedNodes.slice(0, 2)) {
+    const isPresentHere = engine.isPlayerPresentAtNode(cn.id);
     list.push({
       id: `contest_${cn.id}`,
       level: 'alert',
-      tag: '紧急战报',
-      title: `「${cn.name}」星域敌我正面接敌！`,
-      body: `${rankAddr}，监测到双方主力已在「${cn.name}」形成直接对峙！我方直辖舰队已进入射界，请即刻裁定是否亲赴 3D 星域会战。`,
+      tag: isPresentHere ? '强制接敌' : '前线急电',
+      title: isPresentHere ? `「${cn.name}」星域正面接敌！` : `前线「${cn.name}」爆发主力遭遇！`,
+      body: isPresentHere
+        ? `${rankAddr}，我军已在「${cn.name}」与敌军进入射界！开启实时推演即强制开战，您可即刻进入战前指挥台选择亲临 3D、快速演算或撤退。`
+        : `${rankAddr}，前线「${cn.name}」双方主力已正面接敌，启动推演即全面交火，请裁定是否越级亲临指挥或委任前线提督迎战。`,
       mood: 'alert',
-      actionLabel: `定位「${cn.name}」`,
-      actionType: 'focus_node',
+      actionLabel: isPresentHere ? '进入战前指挥台' : '裁定前线战事',
+      actionType: 'open_encounter',
       actionNodeId: cn.id,
     });
   }
@@ -1490,6 +1544,15 @@ function onHoloBriefingAction(item: HoloBriefingItem) {
         if (viewMode.value === 'orbit') exitOrbitView();
         selectStarNode(item.actionNodeId);
         galaxy3D?.focusNode(item.actionNodeId, 260);
+      }
+      break;
+    case 'open_encounter':
+      if (item.actionNodeId !== undefined) {
+        if (viewMode.value === 'orbit') exitOrbitView();
+        selectStarNode(item.actionNodeId);
+        if (engine.engageContestedNode(item.actionNodeId)) {
+          syncFromEngine();
+        }
       }
       break;
   }
@@ -1768,9 +1831,26 @@ function enterTacticalV2Battle() {
 function autoResolveBattle() {
   const rep = engine.autoResolvePendingEncounter();
   if (rep) {
-    showToast(`${rep.sectorName}结算完成：${rep.playerVictory ? '我军大捷！' : '战局失利，残部撤整'}`);
+    showToast(`${rep.sectorName}快速结算完成：${rep.playerVictory ? '我军大捷！' : '战局失利，残部撤整'}`);
   }
   syncFromEngine();
+}
+
+function retreatFromBattle() {
+  const res = engine.retreatFromPendingEncounter();
+  showToast(res.message);
+  if (res.ok && engine.getPlayerDirectFleet()) {
+    selectedNodeId.value = engine.getPlayerDirectFleet()!.currentNodeId;
+  }
+  syncFromEngine();
+  galaxy3D?.syncClusterColorsAndProsperity();
+}
+
+function deferBattleToMap() {
+  if (engine.deferPendingEncounter()) {
+    showToast('已暂缓开火先行检视星图；点击「结束本月·启动实时推演」将强制开战');
+    syncFromEngine();
+  }
 }
 
 function openCareerHub(tab: 'profile' | 'social' | 'history') {
@@ -2676,6 +2756,63 @@ onUnmounted(() => {
   font-weight: 800;
   color: #fecaca;
   margin-bottom: 6px;
+}
+.sv2-enc-banner {
+  margin: 8px 0 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  text-align: left;
+  background: rgba(153, 27, 27, 0.34);
+  border: 1px solid rgba(248, 113, 113, 0.52);
+  color: #fee2e2;
+}
+.sv2-enc-banner.supreme_remote {
+  background: rgba(14, 116, 144, 0.24);
+  border-color: rgba(56, 189, 248, 0.48);
+  color: #e0f2fe;
+}
+.sv2-enc-retreat-row {
+  margin-top: 9px;
+}
+.sv2-enc-retreat-btn {
+  width: 100%;
+  padding: 8px 12px;
+  border-color: rgba(251, 191, 36, 0.48);
+  background: rgba(120, 53, 15, 0.34);
+  color: #fde68a;
+  font-size: 12px;
+  font-weight: 700;
+}
+.sv2-enc-retreat-btn:hover {
+  border-color: rgba(253, 224, 71, 0.82);
+  background: rgba(146, 64, 14, 0.52);
+}
+.sv2-enc-retreat-locked {
+  padding: 7px 11px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  color: #94a3b8;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px dashed rgba(148, 163, 184, 0.32);
+}
+.sv2-enc-defer-row {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+}
+.sv2-enc-defer-btn {
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  font-size: 11.5px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.sv2-enc-defer-btn:hover {
+  color: #e2e8f0;
 }
 .sv2-ending-card { width: min(720px, 94%); max-height: 92%; overflow-y: auto; }
 .sv2-ending-hero {

@@ -755,9 +755,14 @@ export class StrategicV2Engine {
       origin: playerOrigin,
       rankIndex: startRankEntry.idx,
       rankName: displayRankName,
-      merits: (!customRec && !isAcademy793 && chosenFourExOff)
-        ? Math.max(startRankEntry.merits, chosenFourExOff.merits)
-        : startRankEntry.merits,
+      merits: (() => {
+        if (customRec || isAcademy793 || !chosenFourExOff) return startRankEntry.merits;
+        const span = Math.max(0, nextRankEntry.merits - startRankEntry.merits);
+        if (span <= 0) return startRankEntry.merits;
+        // 4EX 原作功勋量纲高达数十万，按当前军衔区间平滑映射至 0~45% 进度，避免打完一场就跨 4 级直升元帅！
+        const frac = Math.min(0.45, ((chosenFourExOff.merits % 10000) / 10000) * 0.45);
+        return Math.round(startRankEntry.merits + span * frac);
+      })(),
       nextRankMerits: nextRankEntry.merits,
       garrisonNodeId,
       isWoundedOrDemoted: false,
@@ -818,13 +823,30 @@ export class StrategicV2Engine {
       'info',
     );
     if (contestedNames.length > 0) {
-      const canJoinAny = this.getContestedNodeIds().some((nid) => this.canPlayerEngageNode(nid));
-      this.logChronicle(
-        canJoinAny
-          ? `⚔ 前线对峙急报：双方主力已在「${contestedNames.join('、')}」正面接敌！你所在职权范围内可立即点选「发起星域会战」亲临 3D 决战。`
-          : `📡 银河战讯：前线「${contestedNames.join('、')}」正爆发主力对峙。你当前任「${auth.officeTitle}」，请立足驻地执勤与军令历练，前线会战将由主力提督自主展开。`,
-        'battle',
-      );
+      const frontlineNodeId = this.getContestedNodeIds().find((nid) => this.isPlayerPresentAtNode(nid));
+      if (frontlineNodeId !== undefined) {
+        const pf = this.getPlayerPresentFleetAtNode(frontlineNodeId);
+        const fSysName = this.getSystem(frontlineNodeId)?.name ?? contestedNames[0];
+        const isStaffHere = this.career.dutyRole === 'staff' && pf?.id === this.career.servingFleetId;
+        this.logChronicle(
+          isStaffHere
+            ? `⚔ 随军接敌急报：你随属的「${pf?.name ?? '主力舰队'}」已在「${fSysName}」与敌军主力正面遭遇！战火一触即发，须即刻随军迎战或启用快速演算。`
+            : `⚔ 正面接敌急报：你亲率的「${pf?.name ?? '主力舰队'}」已在「${fSysName}」与敌军主力狭路相逢！双方已进入射程，请即刻裁定迎战、快速演算或战略撤退。`,
+          'battle',
+        );
+        // 4EX 正统流程：开局本人/直辖或随军舰队正身处交战星域时，直接弹出强制遭遇战指挥台（允许首月暂先检视星图，推演启动即强制交战！）
+        this.triggerEncounter(frontlineNodeId, playerFaction, { deferrable: true, silentLog: true });
+      } else if (auth.canEngageRemoteEncounter) {
+        this.logChronicle(
+          `📡 统帅部前线急电：双方主力已在「${contestedNames.join('、')}」正面接敌！启动实时推演即刻全面开火，你可越级亲临 3D 指挥或委任前线提督自主迎战。`,
+          'battle',
+        );
+      } else {
+        this.logChronicle(
+          `📡 银河战讯：前线「${contestedNames.join('、')}」正爆发主力对峙。你当前任「${auth.officeTitle}」，请立足驻地执勤与军令历练，前线会战将由主力提督自主展开。`,
+          'battle',
+        );
+      }
     }
   }
 
@@ -1113,18 +1135,62 @@ export class StrategicV2Engine {
     return false;
   }
 
-  /** 判断玩家当前是否有权对指定星系的遭遇战决定开战/亲临指挥 */
-  public canPlayerEngageNode(nodeId: number): boolean {
-    if (!this.isNodeContested(nodeId)) return false;
-    const auth = this.getAuthorityProfile();
-    if (auth.canEngageRemoteEncounter) return true;
+  /** 获取玩家本人亲率或随军参战、且正驻留于指定星系的舰队 */
+  public getPlayerPresentFleetAtNode(nodeId: number): StrategicFleetV2 | null {
     const fls = this.getFleetsAtNode(nodeId);
-    return fls.some(
+    return fls.find(
       (f) => f.faction === this.playerFaction && (
         f.admiral.id === this.career.admiral.id
         || (this.career.dutyRole === 'staff' && f.id === this.career.servingFleetId)
       ),
-    );
+    ) ?? null;
+  }
+
+  /** 判断玩家本人（直辖舰队司令或随军幕僚）是否正身处该交战星系（满足即强制参战！） */
+  public isPlayerPresentAtNode(nodeId: number): boolean {
+    if (!this.isNodeContested(nodeId)) return false;
+    return this.getPlayerPresentFleetAtNode(nodeId) !== null;
+  }
+
+  /** 判断玩家当前是否有权对指定星系的遭遇战作出指挥裁决（本人在场强制参战，或 T4 最高统帅远程急电） */
+  public canPlayerEngageNode(nodeId: number): boolean {
+    if (!this.isNodeContested(nodeId)) return false;
+    if (this.isPlayerPresentAtNode(nodeId)) return true;
+    const auth = this.getAuthorityProfile();
+    return auth.canEngageRemoteEncounter;
+  }
+
+  /** 为撤退舰队寻找最合理的己方安全后撤星系（优先直接邻接己方非交战星系，其次 BFS 最近己方星系） */
+  public findRetreatTargetNode(nodeId: number, faction: V2Faction): StarSystemV2 | null {
+    const origin = this.getSystem(nodeId);
+    if (!origin) return null;
+    // 1) 优先直连己方非交战星系
+    for (const cid of origin.connections) {
+      const s = this.getSystem(cid);
+      if (s && s.owner === faction && !this.isNodeContested(s.id)) return s;
+    }
+    // 2) 次选直连己方星系（即使邻近也有小规模接敌）
+    for (const cid of origin.connections) {
+      const s = this.getSystem(cid);
+      if (s && s.owner === faction) return s;
+    }
+    // 3) BFS 寻路到最近己方非交战星系（防止孤立败军卡死在敌占区）
+    const visited = new Set<number>([nodeId]);
+    const queue: number[] = [nodeId];
+    while (queue.length > 0) {
+      const curId = queue.shift()!;
+      const cur = this.getSystem(curId);
+      if (!cur) continue;
+      for (const nid of cur.connections) {
+        if (visited.has(nid)) continue;
+        visited.add(nid);
+        const ns = this.getSystem(nid);
+        if (!ns) continue;
+        if (ns.owner === faction && !this.isNodeContested(ns.id)) return ns;
+        queue.push(nid);
+      }
+    }
+    return null;
   }
 
   /** 评估玩家对指定人脉对象的阶层门禁状态 */
@@ -2048,10 +2114,10 @@ export class StrategicV2Engine {
     return ids;
   }
 
-  /** 主动对当前对峙星系打响会战（严格校验玩家职权：仅参战舰队在场或 T4 最高统帅可决定开战！） */
+  /** 打开对峙星域的战前指挥台（本人在场为强制参战，T4 最高统帅为前线急电裁决） */
   public engageContestedNode(nodeId: number): boolean {
     if (!this.canPlayerEngageNode(nodeId)) return false;
-    this.triggerEncounter(nodeId, this.playerFaction);
+    this.triggerEncounter(nodeId, this.playerFaction, { deferrable: this.clockMode === 'monthly_ap' });
     return true;
   }
 
@@ -2148,6 +2214,13 @@ export class StrategicV2Engine {
       };
     }
     if (fl.recoveryDays > 0) return { ok: false, reason: '该舰队仍在整补恢复期' };
+    if (!isSystemAI && !fl.march && this.isNodeContested(fl.currentNodeId)) {
+      const curName = this.getSystem(fl.currentNodeId)?.name ?? '当前星域';
+      return {
+        ok: false,
+        reason: `「${curName}」正与敌军正面接敌！请进入战前指挥台迎战或下令战略撤退，不可在射界内无损脱离接触。`,
+      };
+    }
     if (fl.currentNodeId === targetNodeId && !fl.march) return { ok: false, reason: '舰队已驻扎于该星系' };
 
     const originId = fl.march ? fl.march.toNodeId : fl.currentNodeId;
@@ -2653,9 +2726,21 @@ export class StrategicV2Engine {
     if (plan && plan.status === 'planned') plan.status = 'cancelled';
   }
 
-  /** 切换双节奏模式：从月度 AP 阶段切入实时行军，或恢复实时流动 */
+  /** 切换双节奏模式：从月度 AP 阶段切入实时行军，或恢复实时流动（若有未决正面接敌星域则强制进入战前指挥台！） */
   public startCampaignRealtime(): void {
     if (this.pendingEncounter || this.winnerFaction) return;
+    // 4EX 强制接敌守门：本人身处交战星域或最高统帅有未决前线接敌，启动推演立刻打响，绝不跳过！
+    const contested = this.getContestedNodeIds();
+    const mandatoryNid = contested.find((nid) => this.isPlayerPresentAtNode(nid));
+    if (mandatoryNid !== undefined) {
+      this.triggerEncounter(mandatoryNid, this.playerFaction, { deferrable: false });
+      return;
+    }
+    const supremeNid = contested.find((nid) => this.canPlayerEngageNode(nid));
+    if (supremeNid !== undefined) {
+      this.triggerEncounter(supremeNid, this.playerFaction, { deferrable: false });
+      return;
+    }
     this.clockMode = 'campaign_realtime';
     this.realtimePaused = false;
   }
@@ -2763,16 +2848,21 @@ export class StrategicV2Engine {
       this.runStrategicAIStep('alliance');
     }
 
-    // 2.5 远方无玩家参战的对峙星域（如少尉在后方驻防时的亚斯提会战）：由双边 AI 自主决出胜负并播报战讯！
+    // 2.5 清理星图上所有尚未决出胜负的对峙星域：有玩家在场/最高统帅则立即强制弹出战前指挥台，否则由双边 AI 自主决战并播报战讯！
     this.remoteBattleCooldownDays -= 1;
     if (this.remoteBattleCooldownDays <= 0) {
       this.remoteBattleCooldownDays = 3;
-      for (const nid of this.getContestedNodeIds()) {
-        if (!this.canPlayerEngageNode(nid)) {
-          this.autoResolveRemoteAiClash(nid);
-          if (this.winnerFaction) return;
-          break;
-        }
+      const contested = this.getContestedNodeIds();
+      const playerNid = contested.find((nid) => this.isPlayerPresentAtNode(nid))
+        ?? contested.find((nid) => this.canPlayerEngageNode(nid));
+      if (playerNid !== undefined) {
+        this.triggerEncounter(playerNid, this.playerFaction, { deferrable: false });
+        return;
+      }
+      for (const nid of contested) {
+        this.autoResolveRemoteAiClash(nid);
+        if (this.winnerFaction) return;
+        break;
       }
     }
 
@@ -3229,7 +3319,14 @@ export class StrategicV2Engine {
       intelRevealedMonths: snap.fezzan?.intelRevealedMonths ?? 0,
       enemyEmbargoMonths: snap.fezzan?.enemyEmbargoMonths ?? 0,
     };
-    this.pendingEncounter = snap.pendingEncounter ?? null;
+    this.pendingEncounter = snap.pendingEncounter
+      ? {
+          ...snap.pendingEncounter,
+          involvement: snap.pendingEncounter.involvement ?? 'frontline_mandatory',
+          canRetreat: snap.pendingEncounter.canRetreat ?? false,
+          canDeferToMap: snap.pendingEncounter.canDeferToMap ?? false,
+        }
+      : null;
     this.winnerFaction = snap.winnerFaction ?? null;
     this.chronicle = snap.chronicle ?? [];
     this.relations = snap.relations ?? [];
@@ -3422,8 +3519,11 @@ export class StrategicV2Engine {
       hasFortress: sys.kind === 'fortress' || sys.landmark === 'artemis_necklace',
       fortressOwner: sys.owner,
       triggeredDateLabel: this.getDateLabel(),
+      involvement: 'supreme_remote',
+      canRetreat: false,
+      canDeferToMap: false,
     };
-    const rep = this.autoResolvePendingEncounter();
+    const rep = this.autoResolvePendingEncounter(true);
     this.pendingEncounter = prevPending;
     if (rep) {
       const leadEmp = empFleets[0]?.admiral.name ?? '帝国主力';
@@ -3436,7 +3536,11 @@ export class StrategicV2Engine {
     }
   }
 
-  private triggerEncounter(nodeId: number, attackerFaction: V2Faction): void {
+  private triggerEncounter(
+    nodeId: number,
+    attackerFaction: V2Faction,
+    opts?: { deferrable?: boolean; silentLog?: boolean },
+  ): void {
     const sys = this.getSystem(nodeId)!;
     const empFleets = this.fleets.filter((f) => f.faction === 'empire' && !f.march && f.currentNodeId === nodeId && totalLoreShipsOf(f.composition) > 0);
     const allFleets = this.fleets.filter((f) => f.faction === 'alliance' && !f.march && f.currentNodeId === nodeId && totalLoreShipsOf(f.composition) > 0);
@@ -3473,6 +3577,29 @@ export class StrategicV2Engine {
       return;
     }
 
+    const presentFleet = this.getPlayerPresentFleetAtNode(nodeId);
+    const involvement: 'frontline_mandatory' | 'supreme_remote' = presentFleet ? 'frontline_mandatory' : 'supreme_remote';
+    const isStaffOnlyHere = Boolean(presentFleet && this.career.dutyRole === 'staff' && presentFleet.id === this.career.servingFleetId);
+    const playerFleetLabel = presentFleet
+      ? (isStaffOnlyHere ? `${presentFleet.name}（随军参谋副官）` : `${presentFleet.name}（亲率直辖主力）`)
+      : '最高统帅部远程前线急电';
+
+    // 战略撤退资格与退路判定（符合 4EX 军规：随军副官无权替司令擅自撤军；保卫己方首都星不得弃都而逃；四面被封则无路可退！）
+    const retreatTarget = this.findRetreatTargetNode(nodeId, this.playerFaction);
+    let canRetreat = false;
+    let retreatBlockedReason: string | undefined;
+    if (involvement === 'frontline_mandatory') {
+      if (isStaffOnlyHere) {
+        retreatBlockedReason = `你当前作为【${presentFleet?.admiral.name ?? '舰队司令'}】麾下随军副官，无权擅自下令全军撤退。`;
+      } else if (sys.kind === 'capital' && sys.owner === this.playerFaction) {
+        retreatBlockedReason = `「${sys.name}」为帝国/同盟首都星，背水死守不可退避！`;
+      } else if (!retreatTarget) {
+        retreatBlockedReason = '周边跃迁航道均无己方安全退路，已陷入包围，唯有一战！';
+      } else {
+        canRetreat = true;
+      }
+    }
+
     this.realtimePaused = true;
     const defenderFaction: V2Faction = attackerFaction === 'empire' ? 'alliance' : 'empire';
     this.pendingEncounter = {
@@ -3493,11 +3620,82 @@ export class StrategicV2Engine {
       hasFortress: sys.kind === 'fortress' || sys.landmark === 'artemis_necklace',
       fortressOwner: sys.owner,
       triggeredDateLabel: this.getDateLabel(),
+      involvement,
+      playerFleetLabel,
+      canRetreat,
+      retreatTargetNodeId: retreatTarget?.id,
+      retreatTargetNodeName: retreatTarget?.name,
+      retreatBlockedReason,
+      canDeferToMap: Boolean(opts?.deferrable),
     };
-    this.logChronicle(
-      `⚔ 【遭遇警报】帝国与同盟舰队在「${sys.name}」爆发遭遇战！战局已自动暂停。`,
-      'battle',
-    );
+    if (!opts?.silentLog) {
+      this.logChronicle(
+        involvement === 'frontline_mandatory'
+          ? `⚔ 【强制接敌 · ${sys.name}】双方舰队已在「${sys.name}」正面遭遇！战局已自动暂停，请即刻下达作战决断。`
+          : `📡 【统帅部前线急电 · ${sys.name}】双方主力已在「${sys.name}」交火！请裁定是否越级接管 3D 指挥或委任前线提督自主迎战。`,
+        'battle',
+      );
+    }
+  }
+
+  /** 仅限月度阶段开局预检时暂缓关闭弹窗先检视星图（推进实时推演时仍将强制弹出交战！） */
+  public deferPendingEncounter(): boolean {
+    if (!this.pendingEncounter || !this.pendingEncounter.canDeferToMap) return false;
+    const nodeName = this.pendingEncounter.nodeName;
+    this.pendingEncounter = null;
+    this.logChronicle(`📋 暂缓「${nodeName}」开火，先行检视星图与整编（点击「启动实时推演」将立刻强制开战）。`, 'info');
+    return true;
+  }
+
+  /** 4EX 正统战略撤退：承受殿后战损（约 10%）与士气下降，撤出正面交战星域退往后方安全星系 */
+  public retreatFromPendingEncounter(): { ok: boolean; message: string } {
+    const enc = this.pendingEncounter;
+    if (!enc) return { ok: false, message: '当前无未决遭遇战。' };
+    if (!enc.canRetreat || enc.retreatTargetNodeId === undefined) {
+      return { ok: false, message: enc.retreatBlockedReason ?? '当前态势不具备战略撤退条件。' };
+    }
+    const targetSys = this.getSystem(enc.retreatTargetNodeId);
+    const originSys = this.getSystem(enc.nodeId);
+    if (!targetSys || !originSys) return { ok: false, message: '未找到撤退目标星系。' };
+
+    const myFleetIds = this.playerFaction === 'empire' ? enc.empireFleetIds : enc.allianceFleetIds;
+    const enemyFaction: V2Faction = this.playerFaction === 'empire' ? 'alliance' : 'empire';
+    let totalRearguardLost = 0;
+
+    for (const fid of myFleetIds) {
+      const fl = this.fleets.find((f) => f.id === fid);
+      if (!fl) continue;
+      const before = totalLoreShipsOf(fl.composition);
+      const survRate = 0.90;
+      fl.composition = {
+        battleships: Math.max(0, Math.round(fl.composition.battleships * survRate)),
+        cruisers: Math.max(0, Math.round(fl.composition.cruisers * survRate)),
+        destroyers: Math.max(0, Math.round(fl.composition.destroyers * survRate)),
+        carriers: Math.max(0, Math.round(fl.composition.carriers * survRate)),
+        supplies: Math.max(0, Math.round(fl.composition.supplies * survRate)),
+      };
+      totalRearguardLost += Math.max(0, before - totalLoreShipsOf(fl.composition));
+      fl.morale = Math.max(25, fl.morale - 16);
+      fl.recoveryDays = 12;
+      fl.march = null;
+      fl.currentNodeId = targetSys.id;
+      this.syncFleetOfficersNode(fl, targetSys.id);
+    }
+
+    // 撤出交战星域后，若该星系原属己方则由敌军顺势占领
+    if (originSys.owner === this.playerFaction) {
+      originSys.owner = enemyFaction;
+      originSys.security = Math.max(24, originSys.security - 18);
+      originSys.visualTier = computePlanetVisualTier(originSys);
+    }
+
+    this.recomputeSupplyNetwork();
+    this.pendingEncounter = null;
+    const msg = `🏳 【战略撤退】我军脱离「${originSys.name}」星域退往「${targetSys.name}」（殿后损失 ${totalRearguardLost.toLocaleString()} 艘，士气 -16）。`;
+    this.logChronicle(msg, 'alert');
+    this.checkVictoryCondition();
+    this.onAutoSaveNeeded?.();
+    return { ok: true, message: msg };
   }
 
   /** 将当前遭遇战打包为标准 BattleBridgeV2 战局载荷，直连 TacticalV2 3D 战场！ */
@@ -3550,8 +3748,8 @@ export class StrategicV2Engine {
     };
   }
 
-  /** 自动演算遭遇战（适合不想亲自打的次要战区） */
-  public autoResolvePendingEncounter(): BattleOutcomeReport | null {
+  /** 自动演算遭遇战（适合快速跳过 3D 战斗或委任前线提督自主决战） */
+  public autoResolvePendingEncounter(isRemoteAiOnly = false): BattleOutcomeReport | null {
     const enc = this.pendingEncounter;
     if (!enc) return null;
 
@@ -3630,16 +3828,17 @@ export class StrategicV2Engine {
       fleets: fleetRecords,
     };
 
-    this.applyBattleOutcome(report);
+    this.applyBattleOutcome(report, isRemoteAiOnly);
     return report;
   }
 
   /** 将 TacticalV2 或自动演算战果精准回写至战略星图、实舰编制、领土归属与生涯功勋！ */
-  public applyBattleOutcome(report: BattleOutcomeReport): void {
+  public applyBattleOutcome(report: BattleOutcomeReport, isRemoteAiOnly = false): void {
     const enc = this.pendingEncounter;
     if (!enc) return;
 
     const sys = this.getSystem(enc.nodeId)!;
+    const playerParticipated = !isRemoteAiOnly && enc.involvement === 'frontline_mandatory';
     let playerMeritsGain = 0;
 
     for (const rec of report.fleets) {
@@ -3648,19 +3847,20 @@ export class StrategicV2Engine {
       fl.composition = { ...rec.survivingComposition };
       fl.morale = Math.max(20, Math.min(100, fl.morale + (rec.faction === report.winner ? 10 : -22)));
 
-      if (rec.faction === this.playerFaction) {
+      if (playerParticipated && rec.faction === this.playerFaction) {
         playerMeritsGain = Math.max(playerMeritsGain, rec.meritsEarned);
       }
 
-      // 败方幸存舰队自动撤往最近己方邻接星系
+      // 败方幸存舰队自动撤往最近己方安全星系（BFS 兜底，杜绝孤立败军残留造成同星系死循环！）
       if (rec.faction !== report.winner && totalLoreShipsOf(fl.composition) > 0) {
-        const retreatNode = sys.connections
-          .map((id) => this.getSystem(id)!)
-          .find((s) => s && s.owner === fl.faction);
+        const retreatNode = this.findRetreatTargetNode(sys.id, fl.faction);
         if (retreatNode) {
           fl.currentNodeId = retreatNode.id;
           this.syncFleetOfficersNode(fl, retreatNode.id);
           fl.recoveryDays = 18;
+        } else {
+          // 全银河已无任何己方退路 → 残部全灭瓦解
+          fl.composition = { battleships: 0, cruisers: 0, destroyers: 0, carriers: 0, supplies: 0 };
         }
       }
     }
@@ -3706,15 +3906,19 @@ export class StrategicV2Engine {
     }
 
     this.recomputeSupplyNetwork();
-    this.career.battlesFought = (this.career.battlesFought ?? 0) + 1;
-    if (report.playerVictory) this.career.victories = (this.career.victories ?? 0) + 1;
-    else this.career.defeats = (this.career.defeats ?? 0) + 1;
-    if (playerMeritsGain > 0) this.awardMerits(playerMeritsGain);
+    if (playerParticipated) {
+      this.career.battlesFought = (this.career.battlesFought ?? 0) + 1;
+      if (report.playerVictory) this.career.victories = (this.career.victories ?? 0) + 1;
+      else this.career.defeats = (this.career.defeats ?? 0) + 1;
+      if (playerMeritsGain > 0) this.awardMerits(playerMeritsGain);
+    }
 
-    this.logChronicle(
-      `★ 【${sys.name}会战落幕】${report.winner === 'empire' ? '银河帝国' : '自由行星同盟'}获胜！${report.reason}`,
-      report.playerVictory ? 'victory' : 'alert',
-    );
+    if (!isRemoteAiOnly) {
+      this.logChronicle(
+        `★ 【${sys.name}会战落幕】${report.winner === 'empire' ? '银河帝国' : '自由行星同盟'}获胜！${report.reason}`,
+        report.playerVictory ? 'victory' : 'alert',
+      );
+    }
     const isMajor = sys.kind === 'fortress' || sys.kind === 'capital' || report.fleets.length >= 2;
     if (isMajor) {
       const totalLost = report.fleets.reduce((acc, f) => acc + f.lostLoreShips, 0);
